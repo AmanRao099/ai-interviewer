@@ -1,0 +1,73 @@
+@import "tailwindcss";
+/* LiveKit's stylesheet is imported from JS in the interview route instead of
+   here — its package exports have no "style" condition, so a CSS @import
+   cannot resolve it, and loading it globally would style pages that never
+   render a LiveKit component. */
+
+@theme {
+  --color-brand-50: oklch(0.97 0.014 275);
+  --color-brand-100: oklch(0.94 0.031 275);
+  --color-brand-200: oklch(0.89 0.061 275);
+  --color-brand-300: oklch(0.81 0.104 275);
+  --color-brand-400: oklch(0.71 0.156 275);
+  --color-brand-500: oklch(0.62 0.196 275);
+  --color-brand-600: oklch(0.55 0.212 275);
+  --color-brand-700: oklch(0.47 0.19 275);
+  --color-brand-800: oklch(0.4 0.156 275);
+  --color-brand-900: oklch(0.35 0.126 275);
+
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+
+  --animate-pulse-ring: pulse-ring 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+@keyframes pulse-ring {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.5;
+  }
+  50% {
+    transform: scale(1.12);
+    opacity: 0.15;
+  }
+}
+
+:root {
+  --background: oklch(0.99 0.002 275);
+  --foreground: oklch(0.21 0.01 275);
+  --muted: oklch(0.96 0.004 275);
+  --border: oklch(0.92 0.006 275);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: oklch(0.17 0.008 275);
+    --foreground: oklch(0.96 0.004 275);
+    --muted: oklch(0.24 0.01 275);
+    --border: oklch(0.3 0.012 275);
+  }
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* The interview room is a fixed-viewport app surface, not a scrolling page. */
+.interview-shell {
+  height: 100dvh;
+  overflow: hidden;
+}
+
+/* Audio-reactive ring around the AI interviewer avatar. */
+.speaking-ring::after {
+  content: "";
+  position: absolute;
+  inset: -8px;
+  border-radius: 9999px;
+  border: 3px solid currentColor;
+  animation: var(--animate-pulse-ring);
+}

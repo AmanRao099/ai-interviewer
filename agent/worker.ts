@@ -1,0 +1,270 @@
+import { fileURLToPath } from "node:url";
+import { config as loadEnv } from "dotenv";
+import {
+  cli,
+  defineAgent,
+  llm,
+  voice,
+  WorkerOptions,
+  type JobContext,
+} from "@livekit/agents";
+import { z } from "zod";
+
+import { flushTurns, triggerEvaluation } from "./api.js";
+import { createRealtimeModel, voiceProvider } from "./model.js";
+import { buildGreeting, buildInstructions } from "./prompt.js";
+import { jobSchema, type InterviewJob, type PendingTurn } from "./types.js";
+
+// The worker runs from agent/, but the secrets live at the repo root. Load
+// .env.local first (Next.js convention, where real keys go) then .env — dotenv
+// never overwrites an already-set variable, so .env.local wins, and a real
+// process environment beats both.
+loadEnv({ path: new URL("../.env.local", import.meta.url).pathname });
+loadEnv({ path: new URL("../.env", import.meta.url).pathname });
+
+/**
+ * LiveKit realtime interview agent (@livekit/agents v1).
+ *
+ * One worker process serves many concurrent rooms; LiveKit dispatches a job per
+ * room. All interview configuration arrives in the room metadata written by
+ * `POST /api/interview/[token]/join`, so this process needs no database access
+ * and no secrets beyond the LiveKit + OpenAI keys and the internal API token.
+ *
+ * Pipeline: OpenAI Realtime (speech-to-speech). Barge-in, VAD and turn
+ * detection happen inside the model — one hop instead of the three a
+ * Deepgram -> LLM -> ElevenLabs cascade would need.
+ */
+
+const FLUSH_INTERVAL_MS = 10_000;
+const FLUSH_BATCH_SIZE = 8;
+
+export default defineAgent({
+  entry: async (ctx: JobContext) => {
+    await ctx.connect();
+    console.log(`[agent] connected to room ${ctx.room.name}`);
+
+    const job = parseJob(ctx.room.metadata);
+    if (!job) {
+      console.error("[agent] room metadata missing or invalid — refusing job");
+      ctx.shutdown("invalid_job_metadata");
+      return;
+    }
+
+    const participant = await ctx.waitForParticipant();
+    console.log(`[agent] candidate joined: ${participant.identity}`);
+
+    const state = new InterviewState(job);
+
+    const instructions = buildInstructions(job);
+    const model = createRealtimeModel(job, instructions);
+    console.log(`[agent] voice provider: ${voiceProvider()}`);
+
+    const agent = new voice.Agent({
+      instructions,
+      tools: {
+        advance_question: llm.tool({
+          description:
+            "Call immediately before asking each planned question, so the transcript can be aligned to the interview plan.",
+          parameters: z.object({
+            order: z
+              .number()
+              .int()
+              .describe("The order number of the question you are about to ask"),
+          }),
+          execute: async ({ order }) => {
+            state.markQuestionAsked(order);
+            return `Now on question ${order} of ${job.questions.length}.`;
+          },
+        }),
+        end_interview: llm.tool({
+          description:
+            "End the interview. Call only after your closing remark, or if the candidate asks to stop.",
+          parameters: z.object({
+            reason: z
+              .enum(["completed", "candidate_requested", "time_limit", "technical_issue"])
+              .describe("Why the interview is ending"),
+          }),
+          execute: async ({ reason }) => {
+            console.log(`[agent] end_interview: ${reason}`);
+            state.markEnding(reason);
+            // Let the model finish its closing sentence before tearing down.
+            setTimeout(() => void shutdown(ctx, state, reason), 4000);
+            return "Interview ended.";
+          },
+        }),
+      },
+    });
+
+    const session = new voice.AgentSession({ llm: model });
+
+    // --- Transcript capture ------------------------------------------------
+    // Both sides are recorded with millisecond offsets from session start, so
+    // the recruiter UI can scrub the recording from any line of transcript.
+    session.on(voice.AgentSessionEventTypes.ConversationItemAdded, (ev) => {
+      const item = ev.item;
+      if (!(item instanceof llm.ChatMessage)) return;
+
+      const text = item.textContent?.trim();
+      if (!text) return;
+
+      if (item.role === "user") {
+        state.addTurn("CANDIDATE", text, { interrupted: false });
+      } else if (item.role === "assistant") {
+        state.addTurn("AGENT", text, { interrupted: item.interrupted });
+      }
+    });
+
+    session.on(voice.AgentSessionEventTypes.Error, (ev) => {
+      console.error("[agent] session error", ev.error);
+    });
+
+    session.on(voice.AgentSessionEventTypes.Close, () => {
+      void shutdown(ctx, state, state.endReason ?? "session_closed");
+    });
+
+    await session.start({ agent, room: ctx.room });
+
+    // --- Greeting ----------------------------------------------------------
+    // `say` rather than `generateReply` so the recruiter's configured opening
+    // line is delivered verbatim instead of being paraphrased by the model.
+    session.say(buildGreeting(job), { allowInterruptions: true });
+
+    // --- Periodic flush ----------------------------------------------------
+    const flushTimer = setInterval(() => {
+      void state.flush();
+    }, FLUSH_INTERVAL_MS);
+
+    // --- Hard time limit ---------------------------------------------------
+    // The agent is instructed to wrap up on its own; this is the backstop for
+    // when it does not, so a session can never bill unbounded model time.
+    const limitTimer = setTimeout(() => {
+      console.warn("[agent] hard time limit reached — ending interview");
+      state.addTurn("SYSTEM", "Interview ended automatically at the time limit.");
+      void shutdown(ctx, state, "time_limit");
+    }, job.maxDurationMinutes * 60_000);
+
+    // --- Candidate leaves --------------------------------------------------
+    ctx.room.on("participantDisconnected", (p) => {
+      if (p.identity !== participant.identity) return;
+      console.log("[agent] candidate disconnected");
+      void shutdown(ctx, state, "disconnected");
+    });
+
+    ctx.addShutdownCallback(async () => {
+      clearInterval(flushTimer);
+      clearTimeout(limitTimer);
+      await state.flush(true);
+      await session.close().catch(() => {});
+    });
+  },
+});
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+class InterviewState {
+  private readonly startedAt = Date.now();
+  private readonly pending: PendingTurn[] = [];
+  private nextIndex = 0;
+  private currentQuestionId: string | null = null;
+  private questionsAsked = 0;
+  private ending: string | null = null;
+  private flushing = false;
+
+  constructor(private readonly job: InterviewJob) {}
+
+  get sessionId() {
+    return this.job.sessionId;
+  }
+
+  get endReason() {
+    return this.ending;
+  }
+
+  markQuestionAsked(order: number) {
+    const question = this.job.questions.find((q) => q.order === order);
+    this.currentQuestionId = question?.id ?? null;
+    this.questionsAsked = Math.max(this.questionsAsked, order);
+  }
+
+  markEnding(reason: string) {
+    this.ending ??= reason;
+  }
+
+  addTurn(
+    speaker: PendingTurn["speaker"],
+    text: string,
+    opts: { interrupted?: boolean } = {},
+  ) {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+
+    this.pending.push({
+      index: this.nextIndex++,
+      speaker,
+      text: trimmed,
+      startMs: Date.now() - this.startedAt,
+      endMs: null,
+      interrupted: opts.interrupted ?? false,
+      questionSpecId: speaker === "CANDIDATE" ? this.currentQuestionId : null,
+    });
+
+    if (this.pending.length >= FLUSH_BATCH_SIZE) void this.flush();
+  }
+
+  /**
+   * Drains the buffer. Turns are put back on failure so a transient network
+   * blip does not silently drop part of the interview.
+   */
+  async flush(force = false): Promise<void> {
+    if (this.flushing || this.pending.length === 0) return;
+
+    this.flushing = true;
+    const batch = this.pending.splice(0, force ? this.pending.length : this.pending.length);
+
+    try {
+      const ok = await flushTurns(this.sessionId, batch, this.questionsAsked);
+      if (!ok) this.pending.unshift(...batch);
+    } finally {
+      this.flushing = false;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function parseJob(metadata: string | undefined): InterviewJob | null {
+  if (!metadata) return null;
+  try {
+    const parsed = jobSchema.safeParse(JSON.parse(metadata));
+    if (!parsed.success) {
+      console.error("[agent] invalid job metadata", parsed.error.issues);
+      return null;
+    }
+    return parsed.data;
+  } catch (error) {
+    console.error("[agent] could not parse room metadata", error);
+    return null;
+  }
+}
+
+let shuttingDown = false;
+
+async function shutdown(ctx: JobContext, state: InterviewState, reason: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+
+  state.markEnding(reason);
+  await state.flush(true);
+
+  // Fire evaluation directly rather than waiting for the room to time out.
+  // The `room_finished` webhook path is idempotent, so a double trigger is safe.
+  await triggerEvaluation(state.sessionId);
+
+  ctx.shutdown(reason);
+}
+
+cli.runApp(new WorkerOptions({ agent: fileURLToPath(import.meta.url) }));

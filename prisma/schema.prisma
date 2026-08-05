@@ -1,0 +1,521 @@
+// AI Video Interviewer — Data Model
+// Provider: PostgreSQL (Neon / Supabase). Use DIRECT_URL for migrations when pooling.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum MemberRole {
+  OWNER
+  ADMIN
+  RECRUITER
+  VIEWER
+}
+
+enum PlanTier {
+  FREE
+  PRO
+  ENTERPRISE
+}
+
+enum InterviewStatus {
+  PENDING // invite created, candidate has not joined
+  IN_PROGRESS // candidate is live in the LiveKit room
+  PROCESSING // room closed, transcript analysis running
+  COMPLETED // evaluation report generated
+  EXPIRED // invite token past expiresAt without a join
+  ABANDONED // candidate joined then dropped before minimum coverage
+  FAILED // pipeline error (see failureReason)
+}
+
+enum TemplateStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+enum SeniorityLevel {
+  INTERN
+  JUNIOR
+  MID
+  SENIOR
+  STAFF
+  PRINCIPAL
+}
+
+enum QuestionKind {
+  INTRODUCTION
+  TECHNICAL
+  BEHAVIORAL
+  SITUATIONAL
+  SYSTEM_DESIGN
+  CULTURE_FIT
+  CLOSING
+}
+
+enum Speaker {
+  AGENT
+  CANDIDATE
+  SYSTEM
+}
+
+enum Recommendation {
+  STRONG_HIRE
+  HIRE
+  HOLD
+  PASS
+  STRONG_PASS
+}
+
+enum EvaluationStatus {
+  QUEUED
+  RUNNING
+  READY
+  FAILED
+}
+
+enum IntegrityFlagKind {
+  MULTIPLE_FACES
+  NO_FACE_DETECTED
+  TAB_BLUR
+  PASTED_TEXT
+  LONG_SILENCE
+  SECOND_VOICE
+  DEVICE_CHANGED
+}
+
+// ---------------------------------------------------------------------------
+// Tenancy & identity (Clerk is the source of truth for credentials)
+// ---------------------------------------------------------------------------
+
+model Organization {
+  id           String   @id @default(cuid())
+  clerkOrgId   String   @unique
+  name         String
+  slug         String   @unique
+  logoUrl      String?
+  plan         PlanTier @default(FREE)
+  // Monthly interview quota enforced in lib/quota.ts
+  monthlyQuota Int      @default(25)
+  interviewsUsed Int    @default(0)
+  quotaResetAt DateTime @default(now())
+
+  // Branding injected into the candidate-facing interview room
+  brandColor   String?  @default("#4f46e5")
+  supportEmail String?
+
+  members    Membership[]
+  templates  InterviewTemplate[]
+  sessions   InterviewSession[]
+  candidates Candidate[]
+  apiKeys    ApiKey[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([plan])
+}
+
+model User {
+  id          String  @id @default(cuid())
+  clerkUserId String  @unique
+  email       String  @unique
+  name        String?
+  avatarUrl   String?
+
+  memberships       Membership[]
+  createdTemplates  InterviewTemplate[] @relation("TemplateAuthor")
+  createdSessions   InterviewSession[]  @relation("SessionCreator")
+  reviews           ReportReview[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Membership {
+  id             String       @id @default(cuid())
+  userId         String
+  organizationId String
+  role           MemberRole   @default(RECRUITER)
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@unique([userId, organizationId])
+  @@index([organizationId, role])
+}
+
+model ApiKey {
+  id             String    @id @default(cuid())
+  organizationId String
+  name           String
+  // Only the SHA-256 hash is stored; prefix is shown in the UI.
+  hashedKey      String    @unique
+  prefix         String
+  lastUsedAt     DateTime?
+  revokedAt      DateTime?
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([organizationId])
+}
+
+// ---------------------------------------------------------------------------
+// Interview definition
+// ---------------------------------------------------------------------------
+
+model InterviewTemplate {
+  id             String         @id @default(cuid())
+  organizationId String
+  authorId       String?
+
+  title          String
+  roleTitle      String
+  department     String?
+  seniority      SeniorityLevel @default(MID)
+  status         TemplateStatus @default(DRAFT)
+
+  jobDescription String         @db.Text
+  // Skills the rubric weights against, e.g. ["React", "System Design", "Ownership"]
+  requiredSkills String[]
+  niceToHave     String[]
+
+  durationMinutes Int     @default(20)
+  // Hard ceiling; agent wraps up early if the plan finishes.
+  maxDurationMinutes Int  @default(30)
+
+  // Persona + guardrails handed to the realtime agent as instructions.
+  systemPrompt   String  @db.Text
+  greeting       String? @db.Text
+  closingRemark  String? @db.Text
+  voiceId        String  @default("alloy")
+  language       String  @default("en-US")
+
+  // Interview behaviour
+  allowFollowUps    Boolean @default(true)
+  maxFollowUpsPerQ  Int     @default(2)
+  interruptible     Boolean @default(true)
+  recordVideo       Boolean @default(true)
+
+  // Weighted competency map: [{ key, label, weight, description }]
+  competencies Json @default("[]")
+
+  questions QuestionSpec[]
+  sessions  InterviewSession[]
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  author       User?        @relation("TemplateAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([organizationId, status])
+  @@index([organizationId, createdAt])
+}
+
+model QuestionSpec {
+  id         String       @id @default(cuid())
+  templateId String
+  order      Int
+  kind       QuestionKind @default(TECHNICAL)
+
+  prompt          String  @db.Text
+  // What a 10/10 answer contains — fed to the evaluator, never spoken aloud.
+  expectedRubric  String  @db.Text
+  // Optional probes the agent may use if the answer is thin.
+  followUpHints   String[]
+  competencyKey   String?
+  weight          Float   @default(1)
+  timeBudgetSec   Int     @default(180)
+  required        Boolean @default(true)
+
+  template InterviewTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  answers  QuestionEvaluation[]
+
+  @@unique([templateId, order])
+  @@index([templateId])
+}
+
+// ---------------------------------------------------------------------------
+// Candidates & live sessions
+// ---------------------------------------------------------------------------
+
+model Candidate {
+  id             String  @id @default(cuid())
+  organizationId String
+  email          String
+  name           String
+  phone          String?
+  resumeUrl      String?
+  linkedinUrl    String?
+
+  organization Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  sessions     InterviewSession[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([organizationId, email])
+  @@index([organizationId, createdAt])
+}
+
+model InterviewSession {
+  id             String          @id @default(cuid())
+  organizationId String
+  templateId     String
+  candidateId    String
+  createdById    String?
+
+  // Tokenized invite: /interview/[token]. Random 32-byte urlsafe value.
+  token       String          @unique
+  status      InterviewStatus @default(PENDING)
+  expiresAt   DateTime
+  // Denormalized so reports survive candidate record edits.
+  candidateName  String
+  candidateEmail String
+
+  // LiveKit
+  livekitRoomName String? @unique
+  livekitRoomSid  String?
+  agentIdentity   String?
+
+  // Timeline
+  invitedAt   DateTime  @default(now())
+  startedAt   DateTime?
+  endedAt     DateTime?
+  durationSec Int?
+
+  // Artifacts
+  recordingUrl    String?
+  recordingEgressId String?
+  audioUrl        String?
+  transcriptUrl   String?
+  // Full transcript blob mirrored in Postgres for search + evaluation replay.
+  transcriptText  String? @db.Text
+
+  // Progress + resilience
+  questionsAsked   Int     @default(0)
+  questionsPlanned Int     @default(0)
+  // Client-side buffer flushed on disconnect so partial interviews still evaluate.
+  fallbackBuffer   Json?
+  reconnectCount   Int     @default(0)
+  failureReason    String?
+
+  // Consent + compliance
+  consentedAt      DateTime?
+  consentIpHash    String?
+  userAgent        String?
+
+  turns         TranscriptTurn[]
+  report        EvaluationReport?
+  integrityFlags IntegrityFlag[]
+  events        SessionEvent[]
+
+  organization Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  template     InterviewTemplate @relation(fields: [templateId], references: [id], onDelete: Restrict)
+  candidate    Candidate         @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  createdBy    User?             @relation("SessionCreator", fields: [createdById], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([organizationId, status])
+  @@index([organizationId, createdAt])
+  @@index([templateId])
+  @@index([candidateId])
+  @@index([status, expiresAt])
+}
+
+model TranscriptTurn {
+  id        String  @id @default(cuid())
+  sessionId String
+  index     Int
+  speaker   Speaker
+  text      String  @db.Text
+
+  // Milliseconds from session start — powers transcript/video sync scrubbing.
+  startMs Int
+  endMs   Int?
+  // ASR confidence 0..1 when available.
+  confidence Float?
+  // Set when the candidate cut the agent off; useful signal for the evaluator.
+  interrupted Boolean @default(false)
+  questionSpecId String?
+
+  session InterviewSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@unique([sessionId, index])
+  @@index([sessionId, startMs])
+}
+
+model SessionEvent {
+  id        String   @id @default(cuid())
+  sessionId String
+  type      String // media_check_passed, joined, agent_ready, egress_started, ...
+  payload   Json?
+  at        DateTime @default(now())
+
+  session InterviewSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, at])
+}
+
+model IntegrityFlag {
+  id        String            @id @default(cuid())
+  sessionId String
+  kind      IntegrityFlagKind
+  atMs      Int
+  detail    String?
+  severity  Int               @default(1) // 1 low .. 3 high
+
+  session InterviewSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, kind])
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation
+// ---------------------------------------------------------------------------
+
+model EvaluationReport {
+  id        String           @id @default(cuid())
+  sessionId String           @unique
+  status    EvaluationStatus @default(QUEUED)
+
+  // 1..10, one decimal. overallScore is the weighted competency roll-up.
+  overallScore       Float?
+  communicationScore Float?
+  technicalScore     Float?
+  problemSolvingScore Float?
+  cultureFitScore    Float?
+  confidenceScore    Float?
+
+  recommendation Recommendation?
+  // Model's self-reported confidence in the recommendation, 0..1.
+  modelConfidence Float?
+
+  summary          String?  @db.Text
+  strengths        String[]
+  improvements     String[]
+  redFlags         String[]
+  suggestedFollowUps String[]
+
+  // [{ key, label, score, weight, rationale }] — drives the radar chart.
+  competencyScores Json @default("[]")
+
+  // Provenance / cost
+  model         String?
+  promptVersion String?
+  inputTokens   Int?
+  outputTokens  Int?
+  latencyMs     Int?
+  rawOutput     Json?
+  failureReason String?
+
+  questionEvaluations QuestionEvaluation[]
+  reviews             ReportReview[]
+
+  session InterviewSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([recommendation])
+  @@index([overallScore])
+}
+
+model QuestionEvaluation {
+  id             String  @id @default(cuid())
+  reportId       String
+  questionSpecId String?
+  order          Int
+
+  questionText   String  @db.Text
+  candidateAnswer String @db.Text
+  expectedRubric String  @db.Text
+
+  score          Float // 1..10
+  rationale      String  @db.Text
+  // Verbatim lines that justify the score, for the "show your work" UI.
+  evidenceQuotes String[]
+  // Transcript offsets so the recruiter can jump the video to this answer.
+  startMs        Int?
+  endMs          Int?
+  answered       Boolean @default(true)
+
+  report       EvaluationReport @relation(fields: [reportId], references: [id], onDelete: Cascade)
+  questionSpec QuestionSpec?    @relation(fields: [questionSpecId], references: [id], onDelete: SetNull)
+
+  @@unique([reportId, order])
+  @@index([reportId])
+}
+
+model ReportReview {
+  id       String @id @default(cuid())
+  reportId String
+  userId   String
+
+  // Human override of the AI verdict — never mutates the model output.
+  overrideRecommendation Recommendation?
+  overrideScore          Float?
+  note                   String?         @db.Text
+
+  report EvaluationReport @relation(fields: [reportId], references: [id], onDelete: Cascade)
+  user   User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@unique([reportId, userId])
+  @@index([reportId])
+}
+
+// ---------------------------------------------------------------------------
+// Ops
+// ---------------------------------------------------------------------------
+
+model WebhookEvent {
+  id         String    @id @default(cuid())
+  source     String // livekit | clerk | resend
+  eventId    String
+  type       String
+  payload    Json
+  // Set once handled — the unique constraint makes delivery idempotent.
+  processedAt DateTime?
+  error      String?
+
+  createdAt DateTime @default(now())
+
+  @@unique([source, eventId])
+  @@index([type, createdAt])
+}
+
+model EmailLog {
+  id        String    @id @default(cuid())
+  sessionId String?
+  to        String
+  subject   String
+  template  String
+  providerId String?
+  sentAt    DateTime  @default(now())
+  openedAt  DateTime?
+  error     String?
+
+  @@index([sessionId])
+  @@index([to])
+}
