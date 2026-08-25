@@ -152,17 +152,32 @@ export async function evaluateSession({
       return { reportId: failed.id, status: EvaluationStatus.FAILED, overallScore: null };
     }
 
-    const result = await generateObject({
-      model: fb,
-      schema: evaluationSchema,
-      system: SYSTEM,
-      prompt,
-      temperature: 0.2,
-      maxRetries: 1,
-    });
-    evaluation = result.object;
-    usage = result.usage ?? {};
-    usedModel = "fallback";
+    try {
+      const result = await generateObject({
+        model: fb,
+        schema: evaluationSchema,
+        system: SYSTEM,
+        prompt,
+        temperature: 0.2,
+        maxRetries: 1,
+      });
+      evaluation = result.object;
+      usage = result.usage ?? {};
+      usedModel = "fallback";
+    } catch (fallbackError) {
+      const failed = await prisma.evaluationReport.update({
+        where: { id: report.id },
+        data: {
+          status: EvaluationStatus.FAILED,
+          failureReason: errorMessage(fallbackError),
+        },
+      });
+      await prisma.interviewSession.update({
+        where: { id: sessionId },
+        data: { status: InterviewStatus.FAILED, failureReason: errorMessage(fallbackError) },
+      });
+      return { reportId: failed.id, status: EvaluationStatus.FAILED, overallScore: null };
+    }
   }
 
   // The model is good at judging each competency and bad at arithmetic, so the

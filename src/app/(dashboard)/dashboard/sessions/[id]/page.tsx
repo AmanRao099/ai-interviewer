@@ -5,7 +5,7 @@ import { prisma } from "@/lib/prisma";
 import { requireOrg } from "@/server/auth";
 import { Badge, Card, CardBody, CardHeader, CardTitle } from "@/components/ui";
 import { RecommendationBadge, StatusBadge } from "@/components/status";
-import { CompetencyRadar, parseCompetencyScores } from "@/components/charts/competency-radar";
+import { CompetencyRadar } from "@/components/charts/competency-radar";
 import { formatDuration, formatScore, scoreTone } from "@/lib/utils";
 import { Playback, SeekLink } from "./playback";
 
@@ -39,7 +39,6 @@ export default async function SessionReportPage({
   if (!session) notFound();
 
   const report = session.report;
-  const competencies = parseCompetencyScores(report?.competencyScores);
 
   return (
     <div className="space-y-6">
@@ -63,25 +62,56 @@ export default async function SessionReportPage({
         </div>
       </div>
 
-      {/* --- Not-yet-ready states get an honest explanation, not an empty page --- */}
+      {/* --- Not-yet-ready / non-completed states get an honest explanation --- */}
       {!report || report.status !== EvaluationStatus.READY ? (
-        <Card>
-          <CardBody className="py-12 text-center">
-            <h2 className="text-base font-semibold">
-              {report?.status === EvaluationStatus.FAILED
-                ? "Evaluation could not be completed"
-                : session.status === "PENDING"
-                  ? "Waiting for the candidate"
-                  : "Evaluation in progress"}
-            </h2>
-            <p className="mx-auto mt-2 max-w-md text-sm text-slate-500 dark:text-slate-400">
-              {report?.failureReason ??
-                (session.status === "PENDING"
-                  ? "This candidate hasn't started their interview yet."
-                  : "The transcript is being analysed. This usually takes under a minute.")}
-            </p>
-          </CardBody>
-        </Card>
+        <div className="space-y-6">
+          <Card>
+            <CardBody className="py-12 text-center">
+              <h2 className="text-base font-semibold">
+                {report?.status === EvaluationStatus.FAILED
+                  ? "Evaluation could not be completed"
+                  : session.status === "PENDING"
+                    ? "Waiting for the candidate"
+                    : session.status === "ABANDONED"
+                      ? "Interview abandoned"
+                      : session.status === "EXPIRED"
+                        ? "Interview link expired"
+                        : "Evaluation in progress"}
+              </h2>
+              <p className="mx-auto mt-2 max-w-md text-sm text-slate-500 dark:text-slate-400">
+                {report?.failureReason ??
+                  (session.status === "PENDING"
+                    ? "This candidate hasn't started their interview yet."
+                    : session.status === "ABANDONED"
+                      ? "The candidate left the interview before completing it."
+                      : session.status === "EXPIRED"
+                        ? "This candidate's interview link expired before they joined."
+                        : "The transcript is being analysed. This usually takes under a minute.")}
+              </p>
+            </CardBody>
+          </Card>
+
+          {session.turns.length > 0 && (
+            <Card>
+              <CardHeader>
+                <CardTitle>Partial transcript</CardTitle>
+              </CardHeader>
+              <CardBody>
+                <Playback
+                  recordingUrl={session.recordingUrl}
+                  turns={session.turns.map((t) => ({
+                    index: t.index,
+                    speaker: t.speaker,
+                    text: t.text,
+                    startMs: t.startMs,
+                    endMs: t.endMs,
+                    interrupted: t.interrupted,
+                  }))}
+                />
+              </CardBody>
+            </Card>
+          )}
+        </div>
       ) : (
         <>
           {/* --- Scores --------------------------------------------------- */}
@@ -112,7 +142,7 @@ export default async function SessionReportPage({
                 <CardTitle>Competency profile</CardTitle>
               </CardHeader>
               <CardBody className="h-72">
-                <CompetencyRadar data={competencies} />
+                <CompetencyRadar rawCompetencies={report.competencyScores} />
               </CardBody>
             </Card>
           </div>

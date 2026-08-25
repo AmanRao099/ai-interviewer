@@ -104,6 +104,9 @@ export function DeviceCheck({
     if (!AudioCtx) return;
 
     const ctx = new AudioCtx();
+    if (ctx.state === "suspended") {
+      void ctx.resume();
+    }
     audioContextRef.current = ctx;
 
     const source = ctx.createMediaStreamSource(stream);
@@ -114,14 +117,17 @@ export function DeviceCheck({
     const data = new Uint8Array(analyser.frequencyBinCount);
 
     const tick = () => {
+      if (ctx.state === "suspended") {
+        void ctx.resume();
+      }
       analyser.getByteTimeDomainData(data);
       let peak = 0;
       for (const sample of data) {
         peak = Math.max(peak, Math.abs(sample - 128) / 128);
       }
       setLevel(peak);
-      // Threshold sits above typical room noise so silence can't pass the gate.
-      if (peak > 0.08) setHeardAudio(true);
+      // Threshold set to 0.015 so any real vocal sound passes, but dead mics stay blocked.
+      if (peak > 0.015) setHeardAudio(true);
       rafRef.current = requestAnimationFrame(tick);
     };
     tick();

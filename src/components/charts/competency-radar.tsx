@@ -25,12 +25,15 @@ export interface CompetencyPoint {
  */
 export function CompetencyRadar({
   data,
+  rawCompetencies,
   color = "#4f46e5",
 }: {
-  data: CompetencyPoint[];
+  data?: CompetencyPoint[];
+  rawCompetencies?: unknown;
   color?: string;
 }) {
-  if (data.length < 3) {
+  const points = data ?? parseCompetencyScores(rawCompetencies);
+  if (points.length < 3) {
     return (
       <div className="flex h-full items-center justify-center text-sm text-slate-500">
         Need at least three competencies to plot a profile.
@@ -40,7 +43,7 @@ export function CompetencyRadar({
 
   return (
     <ResponsiveContainer width="100%" height="100%">
-      <RadarChart data={data} outerRadius="72%">
+      <RadarChart data={points} outerRadius="72%">
         <PolarGrid stroke="currentColor" className="text-slate-200 dark:text-slate-700" />
         <PolarAngleAxis
           dataKey="label"

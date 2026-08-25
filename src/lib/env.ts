@@ -36,8 +36,12 @@ const serverSchema = z.object({
   ANTHROPIC_API_KEY: z.string().min(1).optional(),
   // The AI SDK's Google provider reads this exact name by default.
   GOOGLE_GENERATIVE_AI_API_KEY: z.string().min(1).optional(),
+  GROQ_API_KEY: z.string().min(1).optional(),
+  GROQ_STT_MODEL: z.string().default("whisper-large-v3"),
+  GROQ_TTS_MODEL: z.string().default("canopylabs/orpheus-v1-english"),
+  GROQ_REASONING_MODEL: z.string().default("qwen/qwen3.6-27b"),
   // Defaults to google because its free tier needs no credit card.
-  EVALUATION_PROVIDER: z.enum(["google", "anthropic", "openai"]).default("google"),
+  EVALUATION_PROVIDER: z.enum(["google", "anthropic", "openai", "groq"]).default("google"),
   EVALUATION_MODEL: z.string().default("gemini-2.5-flash"),
   EVALUATION_FALLBACK_MODEL: z.string().default("gemini-2.0-flash"),
 
@@ -84,6 +88,7 @@ const PROVIDER_KEY = {
   google: "GOOGLE_GENERATIVE_AI_API_KEY",
   anthropic: "ANTHROPIC_API_KEY",
   openai: "OPENAI_API_KEY",
+  groq: "GROQ_API_KEY",
 } as const;
 
 /**
@@ -105,7 +110,15 @@ export function assertEvaluationProviderConfigured(): void {
 /** True when the SFU is configured well enough to start an interview room. */
 export function isLiveKitConfigured(): boolean {
   const env = serverEnv();
-  return Boolean(env.LIVEKIT_URL && env.LIVEKIT_API_KEY && env.LIVEKIT_API_SECRET);
+  if (!env.LIVEKIT_URL || !env.LIVEKIT_API_KEY || !env.LIVEKIT_API_SECRET) return false;
+  if (
+    env.LIVEKIT_URL.includes("your-project.livekit.cloud") ||
+    env.LIVEKIT_API_KEY.startsWith("APIxxxxxxxx") ||
+    env.LIVEKIT_API_SECRET === "..."
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /** Narrowed LiveKit credentials, or a readable error naming what's missing. */

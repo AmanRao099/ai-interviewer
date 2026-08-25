@@ -4,6 +4,7 @@ import {
   EgressClient,
   EncodedFileOutput,
   EncodedFileType,
+  RoomAgentDispatch,
   RoomServiceClient,
   S3Upload,
   WebhookReceiver,
@@ -84,12 +85,22 @@ export async function ensureInterviewRoom(
   job: RoomJobContext,
 ): Promise<{ sid: string }> {
   const svc = roomService();
+  try {
+    await svc.deleteRoom(roomName);
+  } catch {
+    // Room didn't exist yet or already closed.
+  }
   const room = await svc.createRoom({
     name: roomName,
     emptyTimeout: 300,
     departureTimeout: 60,
     maxParticipants: 3,
     metadata: JSON.stringify(job),
+    agents: [
+      new RoomAgentDispatch({
+        agentName: "",
+      }) as unknown as RoomAgentDispatch,
+    ],
   });
   return { sid: room.sid };
 }

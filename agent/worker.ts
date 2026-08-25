@@ -19,8 +19,8 @@ import { jobSchema, type InterviewJob, type PendingTurn } from "./types.js";
 // .env.local first (Next.js convention, where real keys go) then .env — dotenv
 // never overwrites an already-set variable, so .env.local wins, and a real
 // process environment beats both.
-loadEnv({ path: new URL("../.env.local", import.meta.url).pathname });
-loadEnv({ path: new URL("../.env", import.meta.url).pathname });
+loadEnv({ path: fileURLToPath(new URL("../.env", import.meta.url)), override: true });
+loadEnv({ path: fileURLToPath(new URL("../.env.local", import.meta.url)), override: true });
 
 /**
  * LiveKit realtime interview agent (@livekit/agents v1).
@@ -125,9 +125,12 @@ export default defineAgent({
     await session.start({ agent, room: ctx.room });
 
     // --- Greeting ----------------------------------------------------------
-    // `say` rather than `generateReply` so the recruiter's configured opening
-    // line is delivered verbatim instead of being paraphrased by the model.
-    session.say(buildGreeting(job), { allowInterruptions: true });
+    // `generateReply` prompts the realtime speech-to-speech model to greet the candidate.
+    try {
+      await session.generateReply();
+    } catch (err) {
+      console.error("[agent] failed to generate initial greeting:", err);
+    }
 
     // --- Periodic flush ----------------------------------------------------
     const flushTimer = setInterval(() => {

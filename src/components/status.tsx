@@ -31,8 +31,8 @@ const RECOMMENDATION_META: Record<
   STRONG_HIRE: { label: "Strong hire", tone: "success" },
   HIRE: { label: "Hire", tone: "info" },
   HOLD: { label: "Hold", tone: "warning" },
-  PASS: { label: "Pass", tone: "danger" },
-  STRONG_PASS: { label: "Strong pass", tone: "danger" },
+  PASS: { label: "No hire", tone: "danger" },
+  STRONG_PASS: { label: "Strong no hire", tone: "danger" },
 };
 
 export function RecommendationBadge({
