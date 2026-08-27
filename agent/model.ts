@@ -61,7 +61,7 @@ export function createRealtimeModel(
   if (provider === "google") {
     return new google.realtime.RealtimeModel({
       apiKey: process.env.GOOGLE_API_KEY ?? process.env.GOOGLE_GENERATIVE_AI_API_KEY,
-      model: process.env.GEMINI_REALTIME_MODEL ?? "gemini-live-2.5-flash-native-audio",
+      model: process.env.GEMINI_REALTIME_MODEL ?? "gemini-2.5-flash",
       instructions,
       voice,
       language: job.language,

@@ -4,6 +4,11 @@ import { MemberRole } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { serverEnv } from "@/lib/env";
 import { slugify } from "@/lib/utils";
+import {
+  claimWebhookEvent,
+  completeWebhookEvent,
+  failWebhookEvent,
+} from "@/server/webhook-events";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -34,15 +39,21 @@ export async function POST(req: Request) {
   }
 
   const eventId = headers["svix-id"];
-  try {
-    await prisma.webhookEvent.create({
-      data: { source: "clerk", eventId, type: event.type, payload: JSON.parse(raw) },
-    });
-  } catch {
+  const claim = await claimWebhookEvent({
+    source: "clerk",
+    eventId,
+    type: event.type,
+    payload: JSON.parse(raw),
+  });
+  if (claim.status === "duplicate") {
     return NextResponse.json({ ok: true, duplicate: true });
   }
+  if (claim.status === "busy") {
+    return NextResponse.json({ ok: false, error: "Event is already processing" }, { status: 409 });
+  }
 
-  const data = event.data;
+  try {
+    const data = event.data;
 
   switch (event.type) {
     case "user.created":
@@ -127,12 +138,12 @@ export async function POST(req: Request) {
       break;
   }
 
-  await prisma.webhookEvent.updateMany({
-    where: { source: "clerk", eventId },
-    data: { processedAt: new Date() },
-  });
-
-  return NextResponse.json({ ok: true });
+    await completeWebhookEvent("clerk", eventId);
+    return NextResponse.json({ ok: true });
+  } catch (error) {
+    await failWebhookEvent("clerk", eventId, error).catch(console.error);
+    return NextResponse.json({ ok: false, error: "Webhook processing failed" }, { status: 500 });
+  }
 }
 
 async function syncMembership(data: Record<string, unknown>) {

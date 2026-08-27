@@ -2,6 +2,7 @@ import "server-only";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createOpenAI } from "@ai-sdk/openai";
+import { createGroq } from "@ai-sdk/groq";
 import type { LanguageModel } from "ai";
 import { assertEvaluationProviderConfigured, serverEnv } from "@/lib/env";
 
@@ -16,6 +17,7 @@ import { assertEvaluationProviderConfigured, serverEnv } from "@/lib/env";
 let anthropicClient: ReturnType<typeof createAnthropic> | null = null;
 let openaiClient: ReturnType<typeof createOpenAI> | null = null;
 let googleClient: ReturnType<typeof createGoogleGenerativeAI> | null = null;
+let groqClient: ReturnType<typeof createGroq> | null = null;
 
 function anthropic() {
   anthropicClient ??= createAnthropic({ apiKey: serverEnv().ANTHROPIC_API_KEY });
@@ -25,7 +27,6 @@ function anthropic() {
 function openai() {
   openaiClient ??= createOpenAI({
     apiKey: serverEnv().OPENAI_API_KEY,
-    compatibility: "strict",
   });
   return openaiClient;
 }
@@ -37,7 +38,14 @@ function google() {
   return googleClient;
 }
 
-type Provider = "google" | "anthropic" | "openai";
+function groq() {
+  groqClient ??= createGroq({
+    apiKey: serverEnv().GROQ_API_KEY,
+  });
+  return groqClient;
+}
+
+type Provider = "google" | "anthropic" | "openai" | "groq";
 
 function modelFor(provider: Provider, modelId: string): LanguageModel {
   switch (provider) {
@@ -47,6 +55,8 @@ function modelFor(provider: Provider, modelId: string): LanguageModel {
       return anthropic()(modelId);
     case "openai":
       return openai()(modelId);
+    case "groq":
+      return groq()(modelId);
   }
 }
 
@@ -60,6 +70,8 @@ function hasKey(provider: Provider): boolean {
       return Boolean(env.ANTHROPIC_API_KEY);
     case "openai":
       return Boolean(env.OPENAI_API_KEY);
+    case "groq":
+      return Boolean(env.GROQ_API_KEY);
   }
 }
 
@@ -84,7 +96,7 @@ export function fallbackModel(): LanguageModel | null {
   const env = serverEnv();
   const primary = env.EVALUATION_PROVIDER;
 
-  const otherProvider = (["google", "anthropic", "openai"] as const).find(
+  const otherProvider = (["google", "anthropic", "openai", "groq"] as const).find(
     (p) => p !== primary && hasKey(p),
   );
   if (otherProvider) {
@@ -103,6 +115,8 @@ function defaultModelFor(provider: Provider): string {
       return "claude-sonnet-5";
     case "openai":
       return "gpt-4o";
+    case "groq":
+      return "llama-3.3-70b-versatile";
   }
 }
 

@@ -1,4 +1,4 @@
-import { Speaker } from "@prisma/client";
+import { InterviewStatus, Prisma } from "@prisma/client";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { transcriptBufferSchema, integrityFlagSchema } from "@/lib/ai/schemas";
@@ -11,17 +11,19 @@ export const dynamic = "force-dynamic";
 const payloadSchema = z.object({
   buffer: transcriptBufferSchema,
   flags: z.array(integrityFlagSchema).max(50).optional(),
+}).superRefine(({ buffer }, ctx) => {
+  const characters = buffer.turns.reduce((total, turn) => total + turn.text.length, 0);
+  if (characters > 200_000) {
+    ctx.addIssue({ code: "custom", message: "Transcript buffer is too large" });
+  }
 });
 
 /**
  * Fallback transcript sink.
  *
- * The agent writes authoritative turns server-side, but if the agent process
- * dies or the data channel drops we would otherwise lose the interview. The
- * browser keeps its own rolling buffer and flushes it here on a heartbeat, on
- * disconnect (via sendBeacon), and on completion.
- *
- * Turns are keyed by `index`, so replaying an overlapping buffer is safe.
+ * The agent writes the authoritative, scored transcript server-side. The
+ * browser buffer is untrusted recovery evidence, so it is stored separately
+ * and never inserted into TranscriptTurn or consumed by evaluation.
  */
 export async function POST(
   req: Request,
@@ -48,28 +50,8 @@ export async function POST(
   const sessionId = result.session.id;
   const { buffer, flags } = parsed.data;
 
-  // Only fill gaps: never overwrite a turn the agent already wrote.
-  const existing = await prisma.transcriptTurn.findMany({
-    where: { sessionId },
-    select: { index: true },
-  });
-  const taken = new Set(existing.map((t) => t.index));
-
-  const rows = buffer.turns
-    .map((turn, i) => ({ turn, index: i }))
-    .filter(({ index }) => !taken.has(index))
-    .map(({ turn, index }) => ({
-      sessionId,
-      index,
-      speaker: turn.speaker as Speaker,
-      text: turn.text,
-      startMs: turn.startMs,
-      endMs: turn.endMs ?? null,
-      interrupted: turn.interrupted ?? false,
-    }));
-
-  if (rows.length > 0) {
-    await prisma.transcriptTurn.createMany({ data: rows, skipDuplicates: true });
+  if (result.session.status !== InterviewStatus.IN_PROGRESS) {
+    return NextResponse.json({ ok: true, ignored: true }, { status: 202 });
   }
 
   if (flags?.length) {
@@ -91,9 +73,10 @@ export async function POST(
         reason: buffer.reason,
         turnCount: buffer.turns.length,
         flushedAt: new Date().toISOString(),
-      },
+        turns: buffer.turns,
+      } as Prisma.InputJsonValue,
     },
   });
 
-  return NextResponse.json({ ok: true, persisted: rows.length });
+  return NextResponse.json({ ok: true, persisted: buffer.turns.length });
 }

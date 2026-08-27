@@ -50,7 +50,7 @@ export function InterviewRoom({
   const { localParticipant } = useLocalParticipant();
   const transcriptions = useTranscriptions();
 
-  const startedAtRef = useRef(Date.now());
+  const [startedAt] = useState(() => Date.now());
   const [elapsed, setElapsed] = useState(0);
   const [ending, setEnding] = useState(false);
   const [showTranscript, setShowTranscript] = useState(true);
@@ -67,10 +67,10 @@ export function InterviewRoom({
   // --- Elapsed timer -------------------------------------------------------
   useEffect(() => {
     const id = setInterval(() => {
-      setElapsed(Math.floor((Date.now() - startedAtRef.current) / 1000));
+      setElapsed(Math.floor((Date.now() - startedAt) / 1000));
     }, 1000);
     return () => clearInterval(id);
-  }, []);
+  }, [startedAt]);
 
   // --- Turns derived from LiveKit text streams -----------------------------
   const turns: Turn[] = useMemo(
@@ -81,13 +81,15 @@ export function InterviewRoom({
             ? ("CANDIDATE" as const)
             : ("AGENT" as const),
         text: t.text,
-        startMs: Math.max(0, t.streamInfo.timestamp - startedAtRef.current),
+        startMs: Math.max(0, t.streamInfo.timestamp - startedAt),
       })),
-    [transcriptions, localParticipant?.identity],
+    [transcriptions, localParticipant?.identity, startedAt],
   );
 
   const turnsRef = useRef<Turn[]>([]);
-  turnsRef.current = turns;
+  useEffect(() => {
+    turnsRef.current = turns;
+  }, [turns]);
 
   // --- Fallback buffer flush ----------------------------------------------
   useEffect(() => {
