@@ -1,7 +1,8 @@
 import "server-only";
 import { InterviewStatus } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
-import { verifyInviteToken } from "@/lib/tokens";
+import { inviteTokenLookupKeys, verifyInviteToken } from "@/lib/tokens";
+import { readTemplateSnapshot, snapshotTemplate } from "@/server/template-snapshot";
 
 /**
  * Token -> session resolution for the public candidate routes.
@@ -27,8 +28,8 @@ export type ResolvedSession = NonNullable<
 >;
 
 function loadSessionByToken(token: string) {
-  return prisma.interviewSession.findUnique({
-    where: { token },
+  return prisma.interviewSession.findFirst({
+    where: { token: { in: inviteTokenLookupKeys(token) } },
     include: {
       organization: {
         select: { id: true, name: true, logoUrl: true, brandColor: true, supportEmail: true },
@@ -40,15 +41,20 @@ function loadSessionByToken(token: string) {
   });
 }
 
-export async function resolveInterviewToken(token: string): Promise<AccessResult> {
+export async function resolveInterviewToken(
+  token: string,
+  options: { allowProcessing?: boolean } = {},
+): Promise<AccessResult> {
   // Cheap signature check first — rejects scanning without touching Postgres.
   if (!verifyInviteToken(token)) return { ok: false, reason: "invalid" };
 
   const session = await loadSessionByToken(token);
   if (!session) return { ok: false, reason: "invalid" };
 
-  if (session.status === InterviewStatus.COMPLETED ||
-      session.status === InterviewStatus.PROCESSING) {
+  if (
+    session.status === InterviewStatus.COMPLETED ||
+    (session.status === InterviewStatus.PROCESSING && !options.allowProcessing)
+  ) {
     return { ok: false, reason: "already_completed" };
   }
 
@@ -91,6 +97,7 @@ export const ACCESS_MESSAGES: Record<AccessFailure, { title: string; body: strin
 
 /** Client-visible session shape — never leaks rubrics or org internals. */
 export function toCandidateView(session: ResolvedSession) {
+  const interview = readTemplateSnapshot(session.templateSnapshot) ?? snapshotTemplate(session.template);
   return {
     sessionId: session.id,
     status: session.status,
@@ -102,12 +109,12 @@ export function toCandidateView(session: ResolvedSession) {
       supportEmail: session.organization.supportEmail,
     },
     interview: {
-      roleTitle: session.template.roleTitle,
-      durationMinutes: session.template.durationMinutes,
-      maxDurationMinutes: session.template.maxDurationMinutes,
-      questionCount: session.template.questions.length,
-      recordVideo: session.template.recordVideo,
-      language: session.template.language,
+      roleTitle: interview.roleTitle,
+      durationMinutes: interview.durationMinutes,
+      maxDurationMinutes: interview.maxDurationMinutes,
+      questionCount: interview.questions.length,
+      recordVideo: interview.recordVideo,
+      language: interview.language,
     },
     expiresAt: session.expiresAt.toISOString(),
   };

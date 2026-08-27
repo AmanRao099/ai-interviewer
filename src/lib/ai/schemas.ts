@@ -122,8 +122,6 @@ export const evaluationSchema = z.object({
   communicationScore: score,
   technicalScore: score,
   problemSolvingScore: score,
-  cultureFitScore: score,
-  confidenceScore: score.describe("Poise and conviction in delivery, not correctness"),
 
   recommendation: recommendationEnum,
   modelConfidence: z

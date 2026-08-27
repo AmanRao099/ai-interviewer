@@ -10,18 +10,19 @@ import {
 } from "@livekit/agents";
 import { z } from "zod";
 
-import { flushTurns, triggerEvaluation } from "./api.js";
+import { flushTurns } from "./api.js";
 import { createRealtimeModel, voiceProvider } from "./model.js";
 import { buildInstructions } from "./prompt.js";
 import { jobSchema, type InterviewJob, type PendingTurn } from "./types.js";
 import { ShutdownGate } from "./shutdown-gate.js";
+import { FlushQueue } from "./flush-queue.js";
 
 // The worker runs from agent/, but the secrets live at the repo root. Load
 // .env.local first (Next.js convention, where real keys go) then .env — dotenv
 // never overwrites an already-set variable, so .env.local wins, and a real
 // process environment beats both.
-loadEnv({ path: fileURLToPath(new URL("../.env", import.meta.url)), override: true });
-loadEnv({ path: fileURLToPath(new URL("../.env.local", import.meta.url)), override: true });
+loadEnv({ path: fileURLToPath(new URL("../.env.local", import.meta.url)) });
+loadEnv({ path: fileURLToPath(new URL("../.env", import.meta.url)) });
 
 /**
  * LiveKit realtime interview agent (@livekit/agents v1).
@@ -148,15 +149,26 @@ export default defineAgent({
     }, job.maxDurationMinutes * 60_000);
 
     // --- Candidate leaves --------------------------------------------------
+    let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
     ctx.room.on("participantDisconnected", (p) => {
       if (p.identity !== participant.identity) return;
-      console.log("[agent] candidate disconnected");
-      void shutdown(ctx, state, "disconnected");
+      console.log("[agent] candidate disconnected; waiting for reconnect");
+      if (disconnectTimer) clearTimeout(disconnectTimer);
+      disconnectTimer = setTimeout(() => {
+        void shutdown(ctx, state, "disconnected");
+      }, 30_000);
+    });
+    ctx.room.on("participantConnected", (p) => {
+      if (p.identity !== participant.identity || !disconnectTimer) return;
+      clearTimeout(disconnectTimer);
+      disconnectTimer = null;
+      console.log("[agent] candidate reconnected");
     });
 
     ctx.addShutdownCallback(async () => {
       clearInterval(flushTimer);
       clearTimeout(limitTimer);
+      if (disconnectTimer) clearTimeout(disconnectTimer);
       await state.flush(true);
       await session.close().catch(() => {});
     });
@@ -169,15 +181,16 @@ export default defineAgent({
 
 class InterviewState {
   private readonly startedAt = Date.now();
-  private readonly pending: PendingTurn[] = [];
-  private nextIndex = 0;
+  private readonly pending = new FlushQueue<PendingTurn>();
+  private nextIndex: number;
   private currentQuestionId: string | null = null;
   private questionsAsked = 0;
   private ending: string | null = null;
-  private flushing = false;
   private readonly shutdownGate = new ShutdownGate();
 
-  constructor(private readonly job: InterviewJob) {}
+  constructor(private readonly job: InterviewJob) {
+    this.nextIndex = job.nextTranscriptIndex;
+  }
 
   get sessionId() {
     return this.job.sessionId;
@@ -227,17 +240,10 @@ class InterviewState {
    * blip does not silently drop part of the interview.
    */
   async flush(force = false): Promise<void> {
-    if (this.flushing || this.pending.length === 0) return;
-
-    this.flushing = true;
-    const batch = this.pending.splice(0, force ? this.pending.length : this.pending.length);
-
-    try {
-      const ok = await flushTurns(this.sessionId, batch, this.questionsAsked);
-      if (!ok) this.pending.unshift(...batch);
-    } finally {
-      this.flushing = false;
-    }
+    await this.pending.flush(
+      (batch) => flushTurns(this.sessionId, batch, this.questionsAsked),
+      force,
+    );
   }
 }
 
@@ -266,10 +272,8 @@ async function shutdown(ctx: JobContext, state: InterviewState, reason: string) 
   state.markEnding(reason);
   await state.flush(true);
 
-  // Fire evaluation directly rather than waiting for the room to time out.
-  // The `room_finished` webhook path is idempotent, so a double trigger is safe.
-  await triggerEvaluation(state.sessionId);
-
+  // Closing the room emits room_finished. That webhook is the sole owner of
+  // duration/recording finalization, evaluation, and recruiter notification.
   ctx.shutdown(reason);
 }
 

@@ -151,8 +151,6 @@ export default async function SessionReportPage({
             <ScoreTile label="Communication" score={report.communicationScore} />
             <ScoreTile label="Technical" score={report.technicalScore} />
             <ScoreTile label="Problem solving" score={report.problemSolvingScore} />
-            <ScoreTile label="Culture fit" score={report.cultureFitScore} />
-            <ScoreTile label="Confidence" score={report.confidenceScore} />
           </div>
 
           {/* --- Narrative ------------------------------------------------ */}

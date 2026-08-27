@@ -71,8 +71,8 @@ export async function POST(req: Request) {
   });
 
   if (questionsAsked !== undefined) {
-    await prisma.interviewSession.update({
-      where: { id: sessionId },
+    await prisma.interviewSession.updateMany({
+      where: { id: sessionId, questionsAsked: { lt: questionsAsked } },
       data: { questionsAsked },
     });
   }

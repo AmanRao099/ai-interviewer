@@ -13,7 +13,7 @@ import {
   useTracks,
   type TrackReference,
 } from "@livekit/components-react";
-import { RoomEvent, Track } from "livekit-client";
+import { Track } from "livekit-client";
 import { Button } from "@/components/ui";
 import { cn, formatDuration } from "@/lib/utils";
 import type { CandidateView } from "@/server/interview-access";
@@ -127,20 +127,12 @@ export function InterviewRoom({
     };
   }, [token]);
 
-  // --- Room lifecycle ------------------------------------------------------
-  useEffect(() => {
-    const handleDisconnect = () => onEnded();
-    room.on(RoomEvent.Disconnected, handleDisconnect);
-    return () => {
-      room.off(RoomEvent.Disconnected, handleDisconnect);
-    };
-  }, [room, onEnded]);
-
   // --- Hard cap ------------------------------------------------------------
   useEffect(() => {
     if (elapsed < maxDurationSeconds) return;
+    onEnded();
     void room.disconnect();
-  }, [elapsed, maxDurationSeconds, room]);
+  }, [elapsed, maxDurationSeconds, onEnded, room]);
 
   const remaining = Math.max(0, maxDurationSeconds - elapsed);
   const lowTime = remaining < 120;
@@ -175,6 +167,7 @@ export function InterviewRoom({
             loading={ending}
             onClick={() => {
               setEnding(true);
+              onEnded();
               void room.disconnect();
             }}
           >

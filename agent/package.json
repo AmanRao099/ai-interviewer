@@ -8,7 +8,7 @@
     "dev": "tsx worker.ts dev",
     "start": "tsx worker.ts start",
     "download-files": "tsx worker.ts download-files",
-    "test": "tsx --test shutdown-gate.test.ts",
+    "test": "tsx --test shutdown-gate.test.ts flush-queue.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

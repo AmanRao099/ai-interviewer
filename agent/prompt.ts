@@ -9,6 +9,10 @@ import type { InterviewJob } from "./types.js";
  *      happens post-hoc against the transcript so it can be audited.
  */
 export function buildInstructions(job: InterviewJob): string {
+  const greeting = buildGreeting(job);
+  const closingRemark =
+    job.closingRemark?.trim() ||
+    "Thanks for your time today. The hiring team will review the interview and follow up with you.";
   const competencies = job.competencies.length
     ? job.competencies
         .map((c) => `- ${c.label}${c.description ? `: ${c.description}` : ""}`)
@@ -46,7 +50,7 @@ ${competencies}
 ${plan}
 
 # How to conduct the interview
-- Open with your greeting, then ask question 1. Never announce the plan or how many questions there are.
+- Open with this exact greeting: "${greeting}" Then ask question 1. Never announce the plan or how many questions there are.
 - Call the \`advance_question\` tool immediately BEFORE you speak each new planned question, passing its order number. This is how the transcript is aligned to the plan — the interview cannot be scored correctly without it.
 - ${followUpRule}
 - One question per turn. Never stack two questions into one utterance.
@@ -59,7 +63,7 @@ ${plan}
 - If the candidate says something that suggests distress or that they want to stop, acknowledge it and call \`end_interview\` with reason "candidate_requested".
 
 # Wrapping up
-- After the last planned question, deliver your closing remark, invite one brief question from the candidate, answer it if you can, then call \`end_interview\` with reason "completed".
+- After the last planned question, say this exact closing remark: "${closingRemark}" Invite one brief question from the candidate, answer it if you can, then call \`end_interview\` with reason "completed".
 - If you are approaching the hard time limit, skip the remaining optional questions, deliver the closing remark, and end.
 
 # Voice

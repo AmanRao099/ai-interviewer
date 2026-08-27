@@ -5,6 +5,8 @@ import { Button, Card, EmptyState } from "@/components/ui";
 import { RecommendationBadge, StatusBadge } from "@/components/status";
 import { formatScore, scoreTone } from "@/lib/utils";
 import { InviteActions } from "./invite-actions";
+import { MemberRole } from "@prisma/client";
+import { inviteTokenFromStorage } from "@/lib/tokens";
 
 export const dynamic = "force-dynamic";
 
@@ -15,6 +17,7 @@ export default async function CandidatesPage({
 }) {
   const { status } = await searchParams;
   const ctx = await requireOrg();
+  const canManageInvites = ctx.role !== MemberRole.VIEWER;
 
   const sessions = await prisma.interviewSession.findMany({
     where: {
@@ -38,9 +41,11 @@ export default async function CandidatesPage({
             Every invite and its outcome.
           </p>
         </div>
-        <Link href="/dashboard/candidates/invite">
-          <Button>Invite candidates</Button>
-        </Link>
+        {canManageInvites && (
+          <Link href="/dashboard/candidates/invite">
+            <Button>Invite candidates</Button>
+          </Link>
+        )}
       </div>
 
       <div className="flex flex-wrap gap-2">
@@ -60,9 +65,11 @@ export default async function CandidatesPage({
           title="No candidates here"
           description="Invite a candidate and their interview status will show up on this board."
           action={
-            <Link href="/dashboard/candidates/invite">
-              <Button>Invite candidates</Button>
-            </Link>
+            canManageInvites ? (
+              <Link href="/dashboard/candidates/invite">
+                <Button>Invite candidates</Button>
+              </Link>
+            ) : undefined
           }
         />
       ) : (
@@ -105,11 +112,13 @@ export default async function CandidatesPage({
                       {formatScore(s.report?.overallScore)}
                     </td>
                     <td className="px-5 py-3 text-right">
-                      <InviteActions
-                        sessionId={s.id}
-                        token={s.token}
-                        status={s.status}
-                      />
+                      {canManageInvites && (
+                        <InviteActions
+                          sessionId={s.id}
+                          token={inviteTokenFromStorage(s.token)}
+                          status={s.status}
+                        />
+                      )}
                     </td>
                   </tr>
                 ))}

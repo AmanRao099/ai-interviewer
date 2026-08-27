@@ -47,6 +47,7 @@ export function roomNameForSession(sessionId: string): string {
 export interface RoomJobContext {
   sessionId: string;
   templateId: string;
+  nextTranscriptIndex: number;
   candidateName: string;
   roleTitle: string;
   jobDescription: string;
@@ -85,11 +86,9 @@ export async function ensureInterviewRoom(
   job: RoomJobContext,
 ): Promise<{ sid: string }> {
   const svc = roomService();
-  try {
-    await svc.deleteRoom(roomName);
-  } catch {
-    // Room didn't exist yet or already closed.
-  }
+  const [existing] = await svc.listRooms([roomName]);
+  if (existing) return { sid: existing.sid };
+
   const room = await svc.createRoom({
     name: roomName,
     emptyTimeout: 300,

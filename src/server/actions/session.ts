@@ -6,11 +6,18 @@ import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { assertRole, requireOrg } from "@/server/auth";
 import { consumeQuota, QuotaError, releaseQuota } from "@/server/quota";
-import { createInviteToken, inviteExpiry, inviteUrl } from "@/lib/tokens";
+import {
+  createInviteToken,
+  inviteExpiry,
+  inviteTokenFromStorage,
+  inviteTokenStorageKey,
+  inviteUrl,
+} from "@/lib/tokens";
 import { sendInterviewInvite } from "@/lib/email";
 import { closeRoom, roomNameForSession } from "@/lib/livekit";
 import { actionError, actionOk, type ActionResult } from "@/server/result";
 import { entityId } from "@/lib/validation";
+import { readTemplateSnapshot, snapshotTemplate } from "@/server/template-snapshot";
 
 const candidateInput = z.object({
   name: z.string().min(1).max(120),
@@ -53,12 +60,12 @@ export async function createInvites(
 
   const template = await prisma.interviewTemplate.findFirst({
     where: { id: input.templateId, organizationId: ctx.organization.id },
-    include: { _count: { select: { questions: true } } },
+    include: { questions: { orderBy: { order: "asc" } } },
   });
   if (!template) return actionError("Interview template not found");
-  if (template.status === TemplateStatus.ARCHIVED)
-    return actionError("This template is archived. Restore it before inviting candidates.");
-  if (template._count.questions === 0)
+  if (template.status !== TemplateStatus.PUBLISHED)
+    return actionError("Publish this template before inviting candidates.");
+  if (template.questions.length === 0)
     return actionError("This template has no questions yet.");
 
   const results: InviteResult[] = [];
@@ -69,10 +76,17 @@ export async function createInvites(
       await consumeQuota(ctx.organization.id);
     } catch (error) {
       if (error instanceof QuotaError) {
-        // Return what succeeded rather than rolling everything back.
-        return results.length > 0
-          ? actionOk(results)
-          : actionError(error.message);
+        const skipped = input.candidates.slice(results.length);
+        results.push(
+          ...skipped.map((candidate) => ({
+            candidateEmail: candidate.email,
+            sessionId: "",
+            url: "",
+            emailed: false,
+            emailError: error.message,
+          })),
+        );
+        break;
       }
       throw error;
     }
@@ -108,11 +122,12 @@ export async function createInvites(
           templateId: template.id,
           candidateId: candidate.id,
           createdById: ctx.user.id,
-          token,
+          token: inviteTokenStorageKey(token),
           expiresAt,
           candidateName: candidate.name,
           candidateEmail: candidate.email,
-          questionsPlanned: template._count.questions,
+          questionsPlanned: template.questions.length,
+          templateSnapshot: snapshotTemplate(template),
         },
       });
 
@@ -173,6 +188,7 @@ export async function resendInvite(sessionId: string): Promise<ActionResult<null
   if (session.status !== InterviewStatus.PENDING && session.status !== InterviewStatus.EXPIRED)
     return actionError("This interview has already started or finished.");
 
+  const snapshot = readTemplateSnapshot(session.templateSnapshot);
   const expiresAt = inviteExpiry();
   await prisma.interviewSession.update({
     where: { id: session.id },
@@ -183,9 +199,9 @@ export async function resendInvite(sessionId: string): Promise<ActionResult<null
     to: session.candidateEmail,
     candidateName: session.candidateName,
     orgName: ctx.organization.name,
-    roleTitle: session.template.roleTitle,
-    durationMinutes: session.template.durationMinutes,
-    inviteUrl: inviteUrl(session.token),
+    roleTitle: snapshot?.roleTitle ?? session.template.roleTitle,
+    durationMinutes: snapshot?.durationMinutes ?? session.template.durationMinutes,
+    inviteUrl: inviteUrl(inviteTokenFromStorage(session.token)),
     expiresAt,
     brandColor: ctx.organization.brandColor,
     sessionId: session.id,
@@ -206,14 +222,24 @@ export async function revokeInvite(sessionId: string): Promise<ActionResult<null
   });
   if (!session) return actionError("Session not found");
 
+  const revoked = await prisma.interviewSession.updateMany({
+    where: {
+      id: session.id,
+      status: { in: [InterviewStatus.PENDING, InterviewStatus.IN_PROGRESS] },
+    },
+    data: {
+      status: InterviewStatus.EXPIRED,
+      expiresAt: new Date(),
+      ...(session.status === InterviewStatus.IN_PROGRESS ? { endedAt: new Date() } : {}),
+    },
+  });
+  if (revoked.count === 0) return actionError("Only pending or active interviews can be revoked.");
+
+  // State is committed first, so the room_finished webhook cannot claim this
+  // session for evaluation while the room is being closed.
   if (session.status === InterviewStatus.IN_PROGRESS && session.livekitRoomName) {
     await closeRoom(session.livekitRoomName);
   }
-
-  await prisma.interviewSession.update({
-    where: { id: session.id },
-    data: { status: InterviewStatus.EXPIRED, expiresAt: new Date() },
-  });
 
   revalidatePath("/dashboard/candidates");
   return actionOk(null);

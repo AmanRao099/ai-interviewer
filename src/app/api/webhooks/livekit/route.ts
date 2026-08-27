@@ -5,6 +5,8 @@ import { recordingPublicUrl, stopRecording, webhookReceiver } from "@/lib/liveki
 import { evaluateSession } from "@/lib/ai/evaluate";
 import { sendReportReadyNotice } from "@/lib/email";
 import { clientEnv } from "@/lib/env";
+import { recoverFallbackTranscript } from "@/server/fallback-transcript";
+import { readTemplateSnapshot } from "@/server/template-snapshot";
 import {
   claimWebhookEvent,
   completeWebhookEvent,
@@ -71,7 +73,7 @@ export async function POST(req: Request) {
 
     case "room_finished": {
       if (roomName) {
-        await finishSession(roomName);
+        await finishSession(roomName, event.room?.sid);
       }
       break;
     }
@@ -115,7 +117,7 @@ async function markAgent(roomName: string, identity: string) {
  * recruiter. Each step is independently guarded so a failure late in the chain
  * cannot roll back progress made earlier.
  */
-async function finishSession(roomName: string) {
+async function finishSession(roomName: string, roomSid?: string) {
   const session = await prisma.interviewSession.findUnique({
     where: { livekitRoomName: roomName },
     include: {
@@ -125,7 +127,26 @@ async function finishSession(roomName: string) {
     },
   });
   if (!session) return;
-  if (session.status === InterviewStatus.COMPLETED) return;
+  // A replacement room may reuse the stable room name. Never let a delayed
+  // room_finished event from the old SID finalize the new active room.
+  if (roomSid && session.livekitRoomSid && roomSid !== session.livekitRoomSid) return;
+  if (
+    session.status === InterviewStatus.COMPLETED ||
+    session.status === InterviewStatus.EXPIRED ||
+    session.status === InterviewStatus.ABANDONED ||
+    session.status === InterviewStatus.FAILED ||
+    session.status === InterviewStatus.PENDING
+  ) return;
+
+  // Claim finalization before side effects. A revoke commits EXPIRED first and
+  // therefore cannot race this transition into evaluation.
+  if (session.status === InterviewStatus.IN_PROGRESS) {
+    const claim = await prisma.interviewSession.updateMany({
+      where: { id: session.id, status: InterviewStatus.IN_PROGRESS },
+      data: { status: InterviewStatus.PROCESSING },
+    });
+    if (claim.count === 0) return;
+  }
 
   if (session.recordingEgressId) {
     await stopRecording(session.recordingEgressId);
@@ -139,21 +160,28 @@ async function finishSession(roomName: string) {
   await prisma.interviewSession.update({
     where: { id: session.id },
     data: {
-      endedAt,
-      durationSec,
-      status: InterviewStatus.PROCESSING,
+      endedAt: session.endedAt ?? endedAt,
+      durationSec: session.durationSec ?? durationSec,
       recordingUrl: session.recordingUrl ?? recordingPublicUrl(session.id),
     },
   });
 
+  await recoverFallbackTranscript(session.id);
   const outcome = await evaluateSession({ sessionId: session.id });
 
   if (outcome.status === "READY" && session.createdBy?.email) {
+    const alreadyNotified = await prisma.emailLog.findFirst({
+      where: { sessionId: session.id, template: "report_ready", error: null },
+      select: { id: true },
+    });
+    if (alreadyNotified) return;
+
+    const snapshot = readTemplateSnapshot(session.templateSnapshot);
     await sendReportReadyNotice({
       to: session.createdBy.email,
       recruiterName: session.createdBy.name,
       candidateName: session.candidateName,
-      roleTitle: session.template.roleTitle,
+      roleTitle: snapshot?.roleTitle ?? session.template.roleTitle,
       overallScore: outcome.overallScore,
       recommendation: null,
       reportUrl: `${clientEnv.appUrl}/dashboard/sessions/${session.id}`,

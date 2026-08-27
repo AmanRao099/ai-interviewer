@@ -280,7 +280,7 @@ model InterviewSession {
   candidateId    String
   createdById    String?
 
-  // Tokenized invite: /interview/[token]. Random 32-byte urlsafe value.
+  // Random lookup component only. The signed bearer is reconstructed server-side.
   token       String          @unique
   status      InterviewStatus @default(PENDING)
   expiresAt   DateTime
@@ -310,6 +310,9 @@ model InterviewSession {
   // Progress + resilience
   questionsAsked   Int     @default(0)
   questionsPlanned Int     @default(0)
+  // Immutable interview definition captured when the invite is created.
+  // Null only for sessions created before snapshotting was introduced.
+  templateSnapshot Json?
   // Client-side buffer flushed on disconnect so partial interviews still evaluate.
   fallbackBuffer   Json?
   reconnectCount   Int     @default(0)

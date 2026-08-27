@@ -11,8 +11,9 @@ import { prisma } from "@/lib/prisma";
 import { evaluationSchema, type Evaluation } from "@/lib/ai/schemas";
 import { fallbackModel, primaryModel, primaryModelId } from "@/lib/ai/provider";
 import { formatDuration } from "@/lib/utils";
+import { readTemplateSnapshot, snapshotTemplate } from "@/server/template-snapshot";
 
-export const EVAL_PROMPT_VERSION = "eval-2026-08-01";
+export const EVAL_PROMPT_VERSION = "eval-2026-08-27";
 
 const SYSTEM = `You are an impartial senior hiring panelist producing a structured assessment from an interview transcript.
 
@@ -64,6 +65,13 @@ export async function evaluateSession({
   });
 
   if (!session) throw new Error(`Session ${sessionId} not found`);
+  if (
+    session.status !== InterviewStatus.PROCESSING &&
+    session.status !== InterviewStatus.COMPLETED &&
+    session.status !== InterviewStatus.FAILED
+  ) {
+    throw new Error(`Session ${sessionId} is not finalized`);
+  }
   if (session.report?.status === EvaluationStatus.READY) {
     return {
       reportId: session.report.id,
@@ -111,14 +119,14 @@ export async function evaluateSession({
     return { reportId: failed.id, status: EvaluationStatus.FAILED, overallScore: null };
   }
 
+  const interview = readTemplateSnapshot(session.templateSnapshot) ?? snapshotTemplate(session.template);
   const prompt = buildEvaluationPrompt({
-    candidateName: session.candidateName,
-    roleTitle: session.template.roleTitle,
-    seniority: session.template.seniority,
-    jobDescription: session.template.jobDescription,
-    requiredSkills: session.template.requiredSkills,
-    competencies: session.template.competencies,
-    questions: session.template.questions.map((q) => ({
+    roleTitle: interview.roleTitle,
+    seniority: interview.seniority,
+    jobDescription: interview.jobDescription,
+    requiredSkills: interview.requiredSkills,
+    competencies: interview.competencies as Prisma.JsonValue,
+    questions: interview.questions.map((q) => ({
       order: q.order,
       prompt: q.prompt,
       expectedRubric: q.expectedRubric,
@@ -195,9 +203,8 @@ export async function evaluateSession({
   const overall = weightedOverall(evaluation);
   const recommendation = recommendationFor(overall);
 
-  const questionSpecByOrder = new Map(
-    session.template.questions.map((q) => [q.order, q]),
-  );
+  const currentQuestionIds = new Set(session.template.questions.map((question) => question.id));
+  const questionSpecByOrder = new Map(interview.questions.map((q) => [q.order, q]));
 
   const saved = await prisma.$transaction(async (tx) => {
     await tx.questionEvaluation.deleteMany({ where: { reportId: report.id } });
@@ -210,8 +217,8 @@ export async function evaluateSession({
         communicationScore: evaluation.communicationScore,
         technicalScore: evaluation.technicalScore,
         problemSolvingScore: evaluation.problemSolvingScore,
-        cultureFitScore: evaluation.cultureFitScore,
-        confidenceScore: evaluation.confidenceScore,
+        cultureFitScore: null,
+        confidenceScore: null,
         recommendation,
         modelConfidence: evaluation.modelConfidence,
         summary: evaluation.summary,
@@ -237,7 +244,7 @@ export async function evaluateSession({
           const span = spanForQuestion(session.turns, qe.candidateAnswer);
           return {
             reportId: report.id,
-            questionSpecId: spec?.id ?? null,
+            questionSpecId: spec && currentQuestionIds.has(spec.id) ? spec.id : null,
             order: qe.order,
             questionText: qe.questionText,
             candidateAnswer: qe.candidateAnswer,
@@ -343,7 +350,6 @@ function renderTranscript(turns: TurnLike[]): string {
 }
 
 function buildEvaluationPrompt(input: {
-  candidateName: string;
   roleTitle: string;
   seniority: string;
   jobDescription: string;
@@ -369,7 +375,6 @@ function buildEvaluationPrompt(input: {
     .join("\n\n");
 
   return [
-    `Candidate: ${input.candidateName}`,
     `Role: ${input.roleTitle} (${input.seniority})`,
     input.durationSec ? `Interview length: ${formatDuration(input.durationSec * 1000)}` : "",
     `Required skills: ${input.requiredSkills.join(", ") || "not specified"}`,

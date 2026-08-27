@@ -25,6 +25,21 @@ export function createInviteToken(): string {
   return `${raw}.${sign(raw)}`;
 }
 
+/** Store only the random lookup key, never the directly usable bearer token. */
+export function inviteTokenStorageKey(token: string): string {
+  return token.split(".", 1)[0] ?? token;
+}
+
+/** Reconstruct a signed token; legacy rows that stored the full token still work. */
+export function inviteTokenFromStorage(stored: string): string {
+  return stored.includes(".") ? stored : `${stored}.${sign(stored)}`;
+}
+
+export function inviteTokenLookupKeys(token: string): string[] {
+  const raw = token.split(".", 1)[0];
+  return raw && raw !== token ? [raw, token] : [token];
+}
+
 /** Constant-time signature check. Returns false for any malformed input. */
 export function verifyInviteToken(token: string): boolean {
   const parts = token.split(".");

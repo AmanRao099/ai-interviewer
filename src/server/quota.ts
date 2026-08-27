@@ -60,14 +60,13 @@ export async function releaseQuota(organizationId: string): Promise<void> {
 }
 
 async function rollOverIfDue(organizationId: string) {
-  const org = await prisma.organization.findUniqueOrThrow({
-    where: { id: organizationId },
+  const now = new Date();
+  // The due-date predicate makes rollover a single-winner operation. A
+  // concurrent request cannot reset a counter after another request consumed.
+  await prisma.organization.updateMany({
+    where: { id: organizationId, quotaResetAt: { lte: now } },
+    data: { interviewsUsed: 0, quotaResetAt: nextResetDate(now) },
   });
 
-  if (org.quotaResetAt > new Date()) return org;
-
-  return prisma.organization.update({
-    where: { id: organizationId },
-    data: { interviewsUsed: 0, quotaResetAt: nextResetDate(new Date()) },
-  });
+  return prisma.organization.findUniqueOrThrow({ where: { id: organizationId } });
 }
