@@ -1,6 +1,12 @@
 import "server-only";
 import { generateObject } from "ai";
-import { EvaluationStatus, InterviewStatus, Prisma, Speaker } from "@prisma/client";
+import {
+  EvaluationStatus,
+  InterviewStatus,
+  Prisma,
+  Speaker,
+  type EvaluationReport,
+} from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { evaluationSchema, type Evaluation } from "@/lib/ai/schemas";
 import { fallbackModel, primaryModel, primaryModelId } from "@/lib/ai/provider";
@@ -66,13 +72,17 @@ export async function evaluateSession({
     };
   }
 
-  // Claim the work before calling the model so concurrent webhook deliveries
-  // do not both spend tokens.
-  const report = await prisma.evaluationReport.upsert({
-    where: { sessionId },
-    create: { sessionId, status: EvaluationStatus.RUNNING },
-    update: { status: EvaluationStatus.RUNNING, failureReason: null },
-  });
+  // Claim the work before calling the model so the agent trigger, webhook, and
+  // a manual retry cannot all spend tokens for the same report.
+  const claim = await claimEvaluation(sessionId, session.report);
+  if (!claim.claimed) {
+    return {
+      reportId: claim.report.id,
+      status: claim.report.status,
+      overallScore: claim.report.overallScore,
+    };
+  }
+  const report = claim.report;
 
   await prisma.interviewSession.update({
     where: { id: sessionId },
@@ -122,7 +132,7 @@ export async function evaluateSession({
   const startedAt = Date.now();
   let evaluation: Evaluation;
   let usedModel = primaryModelId();
-  let usage: { promptTokens?: number; completionTokens?: number } = {};
+  let usage: { inputTokens?: number; outputTokens?: number } = {};
 
   try {
     const result = await generateObject({
@@ -212,8 +222,8 @@ export async function evaluateSession({
         competencyScores: evaluation.competencyScores as unknown as Prisma.InputJsonValue,
         model: usedModel,
         promptVersion: EVAL_PROMPT_VERSION,
-        inputTokens: usage.promptTokens ?? null,
-        outputTokens: usage.completionTokens ?? null,
+        inputTokens: usage.inputTokens ?? null,
+        outputTokens: usage.outputTokens ?? null,
         latencyMs: Date.now() - startedAt,
         rawOutput: evaluation as unknown as Prisma.InputJsonValue,
         failureReason: null,
@@ -256,6 +266,52 @@ export async function evaluateSession({
     status: EvaluationStatus.READY,
     overallScore: saved.overallScore,
   };
+}
+
+const EVALUATION_LEASE_MS = 10 * 60_000;
+
+async function claimEvaluation(
+  sessionId: string,
+  existing: EvaluationReport | null,
+): Promise<{ claimed: boolean; report: EvaluationReport }> {
+  if (!existing) {
+    try {
+      const report = await prisma.evaluationReport.create({
+        data: { sessionId, status: EvaluationStatus.RUNNING },
+      });
+      return { claimed: true, report };
+    } catch (error) {
+      if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== "P2002") {
+        throw error;
+      }
+      const concurrent = await prisma.evaluationReport.findUniqueOrThrow({ where: { sessionId } });
+      return { claimed: false, report: concurrent };
+    }
+  }
+
+  if (
+    existing.status === EvaluationStatus.RUNNING &&
+    Date.now() - existing.updatedAt.getTime() < EVALUATION_LEASE_MS
+  ) {
+    return { claimed: false, report: existing };
+  }
+
+  const claimed = await prisma.evaluationReport.updateMany({
+    where: {
+      id: existing.id,
+      status: existing.status,
+      updatedAt: existing.updatedAt,
+    },
+    data: { status: EvaluationStatus.RUNNING, failureReason: null },
+  });
+
+  if (claimed.count === 1) {
+    const report = await prisma.evaluationReport.findUniqueOrThrow({ where: { id: existing.id } });
+    return { claimed: true, report };
+  }
+
+  const concurrent = await prisma.evaluationReport.findUniqueOrThrow({ where: { id: existing.id } });
+  return { claimed: false, report: concurrent };
 }
 
 // ---------------------------------------------------------------------------

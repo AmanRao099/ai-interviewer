@@ -27,7 +27,6 @@ function anthropic() {
 function openai() {
   openaiClient ??= createOpenAI({
     apiKey: serverEnv().OPENAI_API_KEY,
-    compatibility: "strict",
   });
   return openaiClient;
 }

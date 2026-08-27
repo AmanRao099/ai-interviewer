@@ -12,8 +12,9 @@ import { z } from "zod";
 
 import { flushTurns, triggerEvaluation } from "./api.js";
 import { createRealtimeModel, voiceProvider } from "./model.js";
-import { buildGreeting, buildInstructions } from "./prompt.js";
+import { buildInstructions } from "./prompt.js";
 import { jobSchema, type InterviewJob, type PendingTurn } from "./types.js";
+import { ShutdownGate } from "./shutdown-gate.js";
 
 // The worker runs from agent/, but the secrets live at the repo root. Load
 // .env.local first (Next.js convention, where real keys go) then .env — dotenv
@@ -174,6 +175,7 @@ class InterviewState {
   private questionsAsked = 0;
   private ending: string | null = null;
   private flushing = false;
+  private readonly shutdownGate = new ShutdownGate();
 
   constructor(private readonly job: InterviewJob) {}
 
@@ -193,6 +195,10 @@ class InterviewState {
 
   markEnding(reason: string) {
     this.ending ??= reason;
+  }
+
+  beginShutdown() {
+    return this.shutdownGate.begin();
   }
 
   addTurn(
@@ -254,11 +260,8 @@ function parseJob(metadata: string | undefined): InterviewJob | null {
   }
 }
 
-let shuttingDown = false;
-
 async function shutdown(ctx: JobContext, state: InterviewState, reason: string) {
-  if (shuttingDown) return;
-  shuttingDown = true;
+  if (!state.beginShutdown()) return;
 
   state.markEnding(reason);
   await state.flush(true);

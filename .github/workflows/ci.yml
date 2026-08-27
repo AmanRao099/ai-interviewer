@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DATABASE_URL: postgresql://ci:ci@localhost:5432/ci
+      DIRECT_URL: postgresql://ci:ci@localhost:5432/ci
+      CLERK_SECRET_KEY: sk_test_ci_placeholder
+      TOKEN_SIGNING_SECRET: ci-token-signing-secret-32-bytes-minimum
+      INTERNAL_API_SECRET: ci-internal-api-secret
+      NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: pk_test_ci_placeholder
+      NEXT_PUBLIC_APP_URL: http://localhost:3000
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            agent/package-lock.json
+      - run: npm ci
+      - run: npm ci --prefix agent
+      - run: npm audit --omit=dev
+      - run: npm audit --omit=dev --prefix agent
+      - run: npm run lint
+      - run: npm test
+      - run: npm run typecheck
+      - run: npm run typecheck --prefix agent
+      - run: npm run build

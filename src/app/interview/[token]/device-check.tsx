@@ -53,6 +53,43 @@ export function DeviceCheck({
     audioContextRef.current = null;
   }, []);
 
+  /** Drives the level bar and, more importantly, proves the mic emits signal. */
+  const meter = useCallback((stream: MediaStream) => {
+    const AudioCtx =
+      window.AudioContext ??
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    const ctx = new AudioCtx();
+    if (ctx.state === "suspended") {
+      void ctx.resume();
+    }
+    audioContextRef.current = ctx;
+
+    const source = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 512;
+    source.connect(analyser);
+
+    const data = new Uint8Array(analyser.frequencyBinCount);
+
+    const tick = () => {
+      if (ctx.state === "suspended") {
+        void ctx.resume();
+      }
+      analyser.getByteTimeDomainData(data);
+      let peak = 0;
+      for (const sample of data) {
+        peak = Math.max(peak, Math.abs(sample - 128) / 128);
+      }
+      setLevel(peak);
+      // Threshold set to 0.015 so any real vocal sound passes, but dead mics stay blocked.
+      if (peak > 0.015) setHeardAudio(true);
+      rafRef.current = requestAnimationFrame(tick);
+    };
+    tick();
+  }, []);
+
   const start = useCallback(
     async (video?: string, audio?: string) => {
       if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
@@ -93,45 +130,8 @@ export function DeviceCheck({
         setError(explainMediaError(err));
       }
     },
-    [stop],
+    [meter, stop],
   );
-
-  /** Drives the level bar and, more importantly, proves the mic emits signal. */
-  const meter = (stream: MediaStream) => {
-    const AudioCtx =
-      window.AudioContext ??
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-
-    const ctx = new AudioCtx();
-    if (ctx.state === "suspended") {
-      void ctx.resume();
-    }
-    audioContextRef.current = ctx;
-
-    const source = ctx.createMediaStreamSource(stream);
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 512;
-    source.connect(analyser);
-
-    const data = new Uint8Array(analyser.frequencyBinCount);
-
-    const tick = () => {
-      if (ctx.state === "suspended") {
-        void ctx.resume();
-      }
-      analyser.getByteTimeDomainData(data);
-      let peak = 0;
-      for (const sample of data) {
-        peak = Math.max(peak, Math.abs(sample - 128) / 128);
-      }
-      setLevel(peak);
-      // Threshold set to 0.015 so any real vocal sound passes, but dead mics stay blocked.
-      if (peak > 0.015) setHeardAudio(true);
-      rafRef.current = requestAnimationFrame(tick);
-    };
-    tick();
-  };
 
   useEffect(() => {
     return stop;

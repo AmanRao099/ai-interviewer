@@ -1,10 +1,15 @@
 import { InterviewStatus } from "@prisma/client";
-import { after, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { recordingPublicUrl, stopRecording, webhookReceiver } from "@/lib/livekit";
 import { evaluateSession } from "@/lib/ai/evaluate";
 import { sendReportReadyNotice } from "@/lib/email";
 import { clientEnv } from "@/lib/env";
+import {
+  claimWebhookEvent,
+  completeWebhookEvent,
+  failWebhookEvent,
+} from "@/server/webhook-events";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,7 +20,8 @@ export const maxDuration = 300;
  * LiveKit webhook receiver. Signature-verified, idempotent via WebhookEvent.
  *
  * The important edge: `room_finished` is what closes the loop into evaluation.
- * LiveKit retries on non-2xx, so we ACK fast and do the slow work in `after()`.
+ * LiveKit retries on non-2xx. Processing stays attached to the request so a
+ * failure can be reported and retried instead of being lost after an early ACK.
  */
 export async function POST(req: Request) {
   const authHeader = req.headers.get("Authorization");
@@ -34,23 +40,23 @@ export async function POST(req: Request) {
 
   const eventId = event.id ?? `${event.event}-${event.createdAt ?? Date.now()}`;
 
-  // Idempotency gate: the unique constraint makes a duplicate delivery a no-op.
-  try {
-    await prisma.webhookEvent.create({
-      data: {
-        source: "livekit",
-        eventId,
-        type: event.event,
-        payload: JSON.parse(raw),
-      },
-    });
-  } catch {
+  const claim = await claimWebhookEvent({
+    source: "livekit",
+    eventId,
+    type: event.event,
+    payload: JSON.parse(raw),
+  });
+  if (claim.status === "duplicate") {
     return NextResponse.json({ ok: true, duplicate: true });
+  }
+  if (claim.status === "busy") {
+    return NextResponse.json({ ok: false, error: "Event is already processing" }, { status: 409 });
   }
 
   const roomName = event.room?.name;
 
-  switch (event.event) {
+  try {
+    switch (event.event) {
     case "room_started": {
       if (roomName) await logEvent(roomName, "room_started");
       break;
@@ -65,8 +71,7 @@ export async function POST(req: Request) {
 
     case "room_finished": {
       if (roomName) {
-        // ACK now; evaluation can take a minute.
-        after(() => finishSession(roomName).catch(console.error));
+        await finishSession(roomName);
       }
       break;
     }
@@ -79,14 +84,14 @@ export async function POST(req: Request) {
 
     default:
       break;
+    }
+
+    await completeWebhookEvent("livekit", eventId);
+    return NextResponse.json({ ok: true });
+  } catch (error) {
+    await failWebhookEvent("livekit", eventId, error).catch(console.error);
+    return NextResponse.json({ ok: false, error: "Webhook processing failed" }, { status: 500 });
   }
-
-  await prisma.webhookEvent.updateMany({
-    where: { source: "livekit", eventId },
-    data: { processedAt: new Date() },
-  });
-
-  return NextResponse.json({ ok: true });
 }
 
 async function logEvent(roomName: string, type: string) {
