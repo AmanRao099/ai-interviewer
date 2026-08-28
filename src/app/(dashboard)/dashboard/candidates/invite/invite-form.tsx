@@ -92,8 +92,8 @@ export function InviteForm({
       const failures = result.data.filter((r) => r.emailError).length;
       toast[failures > 0 ? "warning" : "success"](
         failures > 0
-          ? `${result.data.length - failures} of ${result.data.length} invites sent`
-          : `${result.data.length} invite${result.data.length === 1 ? "" : "s"} created`,
+          ? `${result.data.length - failures} of ${result.data.length} invites created`
+          : `${result.data.length} invite${result.data.length === 1 ? "" : "s"} created; emails queued`,
       );
       router.refresh();
     });
@@ -117,7 +117,7 @@ export function InviteForm({
                     <span
                       className={`text-xs ${r.emailed ? "text-emerald-600" : "text-amber-600"}`}
                     >
-                      {r.emailed ? "Emailed" : "Link only"}
+                      {r.emailed ? "Emailed" : r.emailQueued ? "Email queued" : "Link only"}
                     </span>
                     <button
                       onClick={() => {

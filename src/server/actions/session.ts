@@ -5,19 +5,19 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { assertRole, requireOrg } from "@/server/auth";
-import { consumeQuota, QuotaError, releaseQuota } from "@/server/quota";
+import { QuotaError, withQuotaReservation } from "@/server/quota";
 import {
   createInviteToken,
   inviteExpiry,
-  inviteTokenFromStorage,
   inviteTokenStorageKey,
   inviteUrl,
 } from "@/lib/tokens";
-import { sendInterviewInvite } from "@/lib/email";
 import { closeRoom, roomNameForSession } from "@/lib/livekit";
 import { actionError, actionOk, type ActionResult } from "@/server/result";
 import { entityId } from "@/lib/validation";
-import { readTemplateSnapshot, snapshotTemplate } from "@/server/template-snapshot";
+import { snapshotTemplate } from "@/server/template-snapshot";
+import { enqueueBackgroundJob, inviteEmailJobKind, JOB_EVALUATE } from "@/server/background-jobs";
+import { evaluateSession } from "@/lib/ai/evaluate";
 
 const candidateInput = z.object({
   name: z.string().min(1).max(120),
@@ -40,13 +40,14 @@ export interface InviteResult {
   sessionId: string;
   url: string;
   emailed: boolean;
+  emailQueued?: boolean;
   emailError?: string;
 }
 
 /**
  * Creates one tokenized session per candidate and (optionally) emails them.
- * Quota is consumed per candidate and released if that candidate's row fails,
- * so a partial batch never over-charges the organization.
+ * Quota and session persistence commit atomically per candidate. Email delivery
+ * is queued afterward so provider latency cannot strand the action response.
  */
 export async function createInvites(
   raw: InviteInput,
@@ -71,95 +72,83 @@ export async function createInvites(
   const results: InviteResult[] = [];
   const expiresAt = inviteExpiry();
 
-  for (const c of input.candidates) {
+  for (let index = 0; index < input.candidates.length; index += 1) {
+    const c = input.candidates[index]!;
     try {
-      await consumeQuota(ctx.organization.id);
-    } catch (error) {
-      if (error instanceof QuotaError) {
-        const skipped = input.candidates.slice(results.length);
-        results.push(
-          ...skipped.map((candidate) => ({
-            candidateEmail: candidate.email,
-            sessionId: "",
-            url: "",
-            emailed: false,
-            emailError: error.message,
-          })),
-        );
-        break;
-      }
-      throw error;
-    }
-
-    try {
-      const candidate = await prisma.candidate.upsert({
-        where: {
-          organizationId_email: {
-            organizationId: ctx.organization.id,
-            email: c.email.toLowerCase(),
-          },
-        },
-        create: {
-          organizationId: ctx.organization.id,
-          email: c.email.toLowerCase(),
-          name: c.name,
-          phone: c.phone || null,
-          resumeUrl: c.resumeUrl || null,
-          linkedinUrl: c.linkedinUrl || null,
-        },
-        update: {
-          name: c.name,
-          ...(c.phone ? { phone: c.phone } : {}),
-          ...(c.resumeUrl ? { resumeUrl: c.resumeUrl } : {}),
-          ...(c.linkedinUrl ? { linkedinUrl: c.linkedinUrl } : {}),
-        },
-      });
-
       const token = createInviteToken();
-      const session = await prisma.interviewSession.create({
-        data: {
-          organizationId: ctx.organization.id,
-          templateId: template.id,
-          candidateId: candidate.id,
-          createdById: ctx.user.id,
-          token: inviteTokenStorageKey(token),
-          expiresAt,
-          candidateName: candidate.name,
-          candidateEmail: candidate.email,
-          questionsPlanned: template.questions.length,
-          templateSnapshot: snapshotTemplate(template),
+      const { candidate, session } = await withQuotaReservation(
+        ctx.organization.id,
+        async (tx) => {
+          const candidate = await tx.candidate.upsert({
+            where: {
+              organizationId_email: {
+                organizationId: ctx.organization.id,
+                email: c.email.toLowerCase(),
+              },
+            },
+            create: {
+              organizationId: ctx.organization.id,
+              email: c.email.toLowerCase(),
+              name: c.name,
+              phone: c.phone || null,
+              resumeUrl: c.resumeUrl || null,
+              linkedinUrl: c.linkedinUrl || null,
+            },
+            update: {
+              name: c.name,
+              ...(c.phone ? { phone: c.phone } : {}),
+              ...(c.resumeUrl ? { resumeUrl: c.resumeUrl } : {}),
+              ...(c.linkedinUrl ? { linkedinUrl: c.linkedinUrl } : {}),
+            },
+          });
+          const session = await tx.interviewSession.create({
+            data: {
+              organizationId: ctx.organization.id,
+              templateId: template.id,
+              candidateId: candidate.id,
+              createdById: ctx.user.id,
+              token: inviteTokenStorageKey(token),
+              expiresAt,
+              candidateName: candidate.name,
+              candidateEmail: candidate.email,
+              questionsPlanned: template.questions.length,
+              templateSnapshot: snapshotTemplate(template),
+            },
+          });
+          return { candidate, session };
         },
-      });
+      );
 
       const url = inviteUrl(token);
-      let emailed = false;
       let emailError: string | undefined;
 
       if (input.sendEmail) {
-        const res = await sendInterviewInvite({
-          to: candidate.email,
-          candidateName: candidate.name,
-          orgName: ctx.organization.name,
-          roleTitle: template.roleTitle,
-          durationMinutes: template.durationMinutes,
-          inviteUrl: url,
-          expiresAt,
-          brandColor: ctx.organization.brandColor,
-          sessionId: session.id,
-        });
-        emailed = res.ok;
-        if (!res.ok) emailError = res.error;
+        try {
+          await enqueueBackgroundJob(session.id, inviteEmailJobKind(expiresAt));
+        } catch (error) {
+          emailError = error instanceof Error ? error.message : "Could not queue invitation email";
+        }
       }
 
       results.push({
         candidateEmail: candidate.email,
         sessionId: session.id,
         url,
-        emailed,
+        emailed: false,
+        emailQueued: input.sendEmail && !emailError,
         emailError,
       });
     } catch (error) {
-      await releaseQuota(ctx.organization.id);
+      if (error instanceof QuotaError) {
+        results.push(...input.candidates.slice(index).map((candidate) => ({
+          candidateEmail: candidate.email,
+          sessionId: "",
+          url: "",
+          emailed: false,
+          emailError: error.message,
+        })));
+        break;
+      }
       results.push({
         candidateEmail: c.email,
         sessionId: "",
@@ -188,27 +177,22 @@ export async function resendInvite(sessionId: string): Promise<ActionResult<null
   if (session.status !== InterviewStatus.PENDING && session.status !== InterviewStatus.EXPIRED)
     return actionError("This interview has already started or finished.");
 
-  const snapshot = readTemplateSnapshot(session.templateSnapshot);
   const expiresAt = inviteExpiry();
-  await prisma.interviewSession.update({
-    where: { id: session.id },
+  const transitioned = await prisma.interviewSession.updateMany({
+    where: {
+      id: session.id,
+      organizationId: ctx.organization.id,
+      status: session.status,
+    },
     data: { expiresAt, status: InterviewStatus.PENDING },
   });
+  if (transitioned.count === 0)
+    return actionError("The interview state changed. Refresh and try again.");
 
-  const res = await sendInterviewInvite({
-    to: session.candidateEmail,
-    candidateName: session.candidateName,
-    orgName: ctx.organization.name,
-    roleTitle: snapshot?.roleTitle ?? session.template.roleTitle,
-    durationMinutes: snapshot?.durationMinutes ?? session.template.durationMinutes,
-    inviteUrl: inviteUrl(inviteTokenFromStorage(session.token)),
-    expiresAt,
-    brandColor: ctx.organization.brandColor,
-    sessionId: session.id,
-  });
+  await enqueueBackgroundJob(session.id, inviteEmailJobKind(expiresAt));
 
   revalidatePath("/dashboard/candidates");
-  return res.ok ? actionOk(null) : actionError(res.error);
+  return actionOk(null);
 }
 
 /** Invalidates the link. Kills the live room too if the candidate is mid-interview. */
@@ -216,28 +200,38 @@ export async function revokeInvite(sessionId: string): Promise<ActionResult<null
   const ctx = await requireOrg();
   assertRole(ctx, MemberRole.RECRUITER);
 
-  const session = await prisma.interviewSession.findFirst({
-    where: { id: sessionId, organizationId: ctx.organization.id },
-    select: { id: true, status: true, livekitRoomName: true },
-  });
-  if (!session) return actionError("Session not found");
+  const session = await prisma.$transaction(async (tx) => {
+    const now = new Date();
+    const active = await tx.interviewSession.updateMany({
+      where: {
+        id: sessionId,
+        organizationId: ctx.organization.id,
+        status: InterviewStatus.IN_PROGRESS,
+      },
+      data: { status: InterviewStatus.EXPIRED, expiresAt: now, endedAt: now },
+    });
+    if (active.count === 1) {
+      return tx.interviewSession.findUniqueOrThrow({
+        where: { id: sessionId },
+        select: { livekitRoomName: true },
+      });
+    }
 
-  const revoked = await prisma.interviewSession.updateMany({
-    where: {
-      id: session.id,
-      status: { in: [InterviewStatus.PENDING, InterviewStatus.IN_PROGRESS] },
-    },
-    data: {
-      status: InterviewStatus.EXPIRED,
-      expiresAt: new Date(),
-      ...(session.status === InterviewStatus.IN_PROGRESS ? { endedAt: new Date() } : {}),
-    },
+    const pending = await tx.interviewSession.updateMany({
+      where: {
+        id: sessionId,
+        organizationId: ctx.organization.id,
+        status: InterviewStatus.PENDING,
+      },
+      data: { status: InterviewStatus.EXPIRED, expiresAt: now },
+    });
+    return pending.count === 1 ? { livekitRoomName: null } : null;
   });
-  if (revoked.count === 0) return actionError("Only pending or active interviews can be revoked.");
+  if (!session) return actionError("Only pending or active interviews can be revoked.");
 
   // State is committed first, so the room_finished webhook cannot claim this
   // session for evaluation while the room is being closed.
-  if (session.status === InterviewStatus.IN_PROGRESS && session.livekitRoomName) {
+  if (session.livekitRoomName) {
     await closeRoom(session.livekitRoomName);
   }
 
@@ -287,9 +281,34 @@ export async function upsertReview(
   });
 
   revalidatePath(`/dashboard/sessions/${report.sessionId}`);
+  revalidatePath("/dashboard/candidates");
   return actionOk(null);
 }
 
 export async function roomNameFor(sessionId: string): Promise<string> {
   return roomNameForSession(sessionId);
+}
+
+/** Manually trigger or re-run evaluation for a session. */
+export async function triggerEvaluation(
+  sessionId: string,
+): Promise<ActionResult<{ reportId: string }>> {
+  const ctx = await requireOrg();
+  assertRole(ctx, MemberRole.RECRUITER);
+
+  const session = await prisma.interviewSession.findFirst({
+    where: { id: sessionId, organizationId: ctx.organization.id },
+    select: { id: true, status: true },
+  });
+  if (!session) return actionError("Session not found");
+
+  try {
+    const outcome = await evaluateSession({ sessionId });
+    revalidatePath(`/dashboard/sessions/${sessionId}`);
+    revalidatePath("/dashboard/candidates");
+    revalidatePath("/dashboard");
+    return actionOk({ reportId: outcome.reportId });
+  } catch (error) {
+    return actionError(error instanceof Error ? error.message : "Evaluation failed");
+  }
 }

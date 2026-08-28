@@ -5,8 +5,9 @@ import { Button, Card, EmptyState } from "@/components/ui";
 import { RecommendationBadge, StatusBadge } from "@/components/status";
 import { formatScore, scoreTone } from "@/lib/utils";
 import { InviteActions } from "./invite-actions";
-import { MemberRole } from "@prisma/client";
+import { InterviewStatus, MemberRole } from "@prisma/client";
 import { inviteTokenFromStorage } from "@/lib/tokens";
+import { readTemplateSnapshot } from "@/server/template-snapshot";
 
 export const dynamic = "force-dynamic";
 
@@ -18,11 +19,15 @@ export default async function CandidatesPage({
   const { status } = await searchParams;
   const ctx = await requireOrg();
   const canManageInvites = ctx.role !== MemberRole.VIEWER;
+  const normalizedStatus = status?.toUpperCase();
+  const statusFilter = Object.values(InterviewStatus).includes(normalizedStatus as InterviewStatus)
+    ? (normalizedStatus as InterviewStatus)
+    : undefined;
 
   const sessions = await prisma.interviewSession.findMany({
     where: {
       organizationId: ctx.organization.id,
-      ...(status ? { status: status.toUpperCase() as never } : {}),
+      ...(statusFilter ? { status: statusFilter } : {}),
     },
     orderBy: { createdAt: "desc" },
     take: 100,
@@ -98,7 +103,7 @@ export default async function CandidatesPage({
                       </Link>
                     </td>
                     <td className="px-5 py-3 text-slate-600 dark:text-slate-300">
-                      {s.template.roleTitle}
+                      {readTemplateSnapshot(s.templateSnapshot)?.roleTitle ?? s.template.roleTitle}
                     </td>
                     <td className="px-5 py-3">
                       <StatusBadge status={s.status} />

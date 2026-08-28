@@ -8,6 +8,8 @@ import { RecommendationBadge, StatusBadge } from "@/components/status";
 import { CompetencyRadar } from "@/components/charts/competency-radar";
 import { formatDuration, formatScore, scoreTone } from "@/lib/utils";
 import { Playback, SeekLink } from "./playback";
+import { readTemplateSnapshot } from "@/server/template-snapshot";
+import { SessionEvaluateButton } from "./session-evaluate-button";
 
 export const dynamic = "force-dynamic";
 
@@ -20,7 +22,6 @@ export default async function SessionReportPage({
   const ctx = await requireOrg();
 
   const session = await prisma.interviewSession.findFirst({
-    // Org scoping in the WHERE clause, not a post-fetch check.
     where: { id, organizationId: ctx.organization.id },
     include: {
       template: { select: { roleTitle: true, seniority: true, durationMinutes: true } },
@@ -39,6 +40,7 @@ export default async function SessionReportPage({
   if (!session) notFound();
 
   const report = session.report;
+  const interview = readTemplateSnapshot(session.templateSnapshot);
 
   return (
     <div className="space-y-6">
@@ -52,11 +54,24 @@ export default async function SessionReportPage({
           </Link>
           <h1 className="mt-1 text-2xl font-semibold">{session.candidateName}</h1>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            {session.template.roleTitle} · {session.candidateEmail}
+            {interview?.roleTitle ?? session.template.roleTitle} · {session.candidateEmail}
             {session.durationSec ? ` · ${formatDuration(session.durationSec * 1000)}` : ""}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-3">
+          {session.turns.length > 0 && (
+            <SessionEvaluateButton
+              sessionId={session.id}
+              label={
+                report?.status === EvaluationStatus.READY
+                  ? "Re-evaluate"
+                  : report?.status === EvaluationStatus.FAILED
+                    ? "Retry Evaluation"
+                    : "Run Evaluation"
+              }
+              variant={report?.status === EvaluationStatus.READY ? "secondary" : "primary"}
+            />
+          )}
           <StatusBadge status={session.status} />
           <RecommendationBadge recommendation={report?.recommendation ?? null} />
         </div>
@@ -88,6 +103,18 @@ export default async function SessionReportPage({
                         ? "This candidate's interview link expired before they joined."
                         : "The transcript is being analysed. This usually takes under a minute.")}
               </p>
+              {session.turns.length > 0 && (
+                <div className="mt-6 flex justify-center">
+                  <SessionEvaluateButton
+                    sessionId={session.id}
+                    label={
+                      report?.status === EvaluationStatus.FAILED
+                        ? "Retry Evaluation"
+                        : "Run Evaluation Now"
+                    }
+                  />
+                </div>
+              )}
             </CardBody>
           </Card>
 
@@ -98,7 +125,9 @@ export default async function SessionReportPage({
               </CardHeader>
               <CardBody>
                 <Playback
-                  recordingUrl={session.recordingUrl}
+                  recordingUrl={
+                    session.recordingObjectKey ? `/api/recordings/${session.id}` : null
+                  }
                   turns={session.turns.map((t) => ({
                     index: t.index,
                     speaker: t.speaker,
@@ -189,7 +218,9 @@ export default async function SessionReportPage({
             </CardHeader>
             <CardBody>
               <Playback
-                recordingUrl={session.recordingUrl}
+                recordingUrl={
+                  session.recordingObjectKey ? `/api/recordings/${session.id}` : null
+                }
                 turns={session.turns.map((t) => ({
                   index: t.index,
                   speaker: t.speaker,

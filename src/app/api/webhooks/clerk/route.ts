@@ -182,7 +182,9 @@ async function syncMembership(data: Record<string, unknown>) {
       ? MemberRole.ADMIN
       : str(data.role) === "org:owner"
         ? MemberRole.OWNER
-        : MemberRole.RECRUITER;
+        : str(data.role) === "org:viewer"
+          ? MemberRole.VIEWER
+          : MemberRole.RECRUITER;
 
   await prisma.membership.upsert({
     where: { userId_organizationId: { userId: user.id, organizationId: organization.id } },

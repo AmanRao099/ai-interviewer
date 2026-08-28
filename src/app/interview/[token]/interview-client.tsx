@@ -52,16 +52,18 @@ export function InterviewClient({
 
   const handleDisconnected = useCallback(async () => {
     if (intentionalEnd.current) return;
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    try {
-      const response = await fetch(`/api/interview/${token}`, { cache: "no-store" });
-      const data = (await response.json()) as { ok?: boolean; reason?: string };
-      if (data.reason === "already_completed") {
-        finishSuccessfully();
-        return;
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      try {
+        const response = await fetch(`/api/interview/${token}`, { cache: "no-store" });
+        const data = (await response.json()) as { ok?: boolean; reason?: string };
+        if (data.reason === "already_completed") {
+          finishSuccessfully();
+          return;
+        }
+      } catch {
+        // Retry briefly while the room-finished webhook commits finalization.
       }
-    } catch {
-      // The recovery message below is intentionally conservative.
     }
     setError("The connection ended before completion was confirmed. Recheck your network and rejoin; your saved responses will be preserved.");
     setPhase("error");
@@ -126,7 +128,6 @@ export function InterviewClient({
           token={token}
           session={session}
           maxDurationSeconds={connection.maxDurationSeconds}
-          onEnded={finishSuccessfully}
         />
       </LiveKitRoom>
     );

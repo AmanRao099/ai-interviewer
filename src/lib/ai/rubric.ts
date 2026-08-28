@@ -35,7 +35,7 @@ function buildPrompt(input: RubricInput): string {
     `Interview duration: ${input.durationMinutes} minutes`,
     input.questionCount ? `Target question count: ${input.questionCount}` : null,
     input.requiredSkills?.length
-      ? `Required skills (must be covered): ${input.requiredSkills.join(", ")}`
+      ? `Required skills (prioritize the highest-signal capabilities; do not force one question per skill): ${input.requiredSkills.join(", ")}`
       : null,
     input.focusAreas?.length
       ? `Recruiter's stated focus: ${input.focusAreas.join(", ")}`

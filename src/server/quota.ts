@@ -1,4 +1,5 @@
 import "server-only";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 
 /**
@@ -69,4 +70,25 @@ async function rollOverIfDue(organizationId: string) {
   });
 
   return prisma.organization.findUniqueOrThrow({ where: { id: organizationId } });
+}
+
+/** Reserve quota and create its interview in the same transaction. */
+export async function withQuotaReservation<T>(
+  organizationId: string,
+  create: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  return prisma.$transaction(async (tx) => {
+    const now = new Date();
+    await tx.organization.updateMany({
+      where: { id: organizationId, quotaResetAt: { lte: now } },
+      data: { interviewsUsed: 0, quotaResetAt: nextResetDate(now) },
+    });
+    const org = await tx.organization.findUniqueOrThrow({ where: { id: organizationId } });
+    const reserved = await tx.organization.updateMany({
+      where: { id: organizationId, interviewsUsed: { lt: org.monthlyQuota } },
+      data: { interviewsUsed: { increment: 1 } },
+    });
+    if (reserved.count === 0) throw new QuotaError(org.interviewsUsed, org.monthlyQuota);
+    return create(tx);
+  });
 }

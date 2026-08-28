@@ -1,5 +1,4 @@
 import { fileURLToPath } from "node:url";
-import { config as loadEnv } from "dotenv";
 import {
   cli,
   defineAgent,
@@ -17,13 +16,6 @@ import { jobSchema, type InterviewJob, type PendingTurn } from "./types.js";
 import { ShutdownGate } from "./shutdown-gate.js";
 import { FlushQueue } from "./flush-queue.js";
 
-// The worker runs from agent/, but the secrets live at the repo root. Load
-// .env.local first (Next.js convention, where real keys go) then .env — dotenv
-// never overwrites an already-set variable, so .env.local wins, and a real
-// process environment beats both.
-loadEnv({ path: fileURLToPath(new URL("../.env.local", import.meta.url)) });
-loadEnv({ path: fileURLToPath(new URL("../.env", import.meta.url)) });
-
 /**
  * LiveKit realtime interview agent (@livekit/agents v1).
  *
@@ -32,13 +24,11 @@ loadEnv({ path: fileURLToPath(new URL("../.env", import.meta.url)) });
  * `POST /api/interview/[token]/join`, so this process needs no database access
  * and no secrets beyond the LiveKit + OpenAI keys and the internal API token.
  *
- * Pipeline: OpenAI Realtime (speech-to-speech). Barge-in, VAD and turn
- * detection happen inside the model — one hop instead of the three a
- * Deepgram -> LLM -> ElevenLabs cascade would need.
+ * Pipeline: Speech-to-speech. Barge-in, VAD and turn detection happen inside the model.
  */
 
-const FLUSH_INTERVAL_MS = 10_000;
-const FLUSH_BATCH_SIZE = 8;
+const FLUSH_INTERVAL_MS = 2_000;
+const FLUSH_BATCH_SIZE = 1;
 
 export default defineAgent({
   entry: async (ctx: JobContext) => {
@@ -124,7 +114,18 @@ export default defineAgent({
       void shutdown(ctx, state, state.endReason ?? "session_closed");
     });
 
-    await session.start({ agent, room: ctx.room });
+    await session.start({
+      agent,
+      room: ctx.room,
+      inputOptions: {
+        // A browser refresh must not close the agent; our explicit 30-second
+        // grace timer owns reconnect behavior.
+        closeOnDisconnect: false,
+        // Agent-initiated completion must close the room so room_finished is
+        // emitted immediately and the candidate is disconnected cleanly.
+        deleteRoomOnClose: true,
+      },
+    });
 
     // --- Greeting ----------------------------------------------------------
     // `generateReply` prompts the realtime speech-to-speech model to greet the candidate.

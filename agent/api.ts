@@ -28,8 +28,8 @@ async function post(path: string, body: unknown): Promise<Response> {
 
 /**
  * Flushes buffered turns. Failures are logged, not thrown — losing a transcript
- * batch must never take down a live interview, and the browser fallback buffer
- * covers the gap.
+ * batch must never take down a live interview. The browser buffer remains
+ * untrusted diagnostic evidence and is never substituted into scored turns.
  */
 export async function flushTurns(
   sessionId: string,

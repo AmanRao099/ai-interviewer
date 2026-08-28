@@ -57,18 +57,6 @@ export async function POST(
     return NextResponse.json({ ok: true, ignored: true }, { status: 202 });
   }
 
-  if (flags?.length) {
-    await prisma.integrityFlag.createMany({
-      data: flags.map((f) => ({
-        sessionId,
-        kind: f.kind,
-        atMs: f.atMs,
-        detail: f.detail ?? null,
-        severity: f.severity,
-      })),
-    });
-  }
-
   await prisma.interviewSession.update({
     where: { id: sessionId },
     data: {
@@ -77,6 +65,7 @@ export async function POST(
         turnCount: buffer.turns.length,
         flushedAt: new Date().toISOString(),
         turns: buffer.turns,
+        flags: flags ?? [],
       } as Prisma.InputJsonValue,
     },
   });

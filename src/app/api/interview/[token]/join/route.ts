@@ -172,17 +172,41 @@ export async function POST(
     },
   });
 
-  // Best-effort recording. Never fail the join over it.
-  if (template.recordVideo && !session.recordingEgressId) {
+  // Claim recording per room SID before starting egress. Concurrent join calls
+  // for the same room cannot start duplicates; a replacement room gets a new
+  // recording even when the previous room had an egress ID.
+  if (template.recordVideo) {
+    const recordingClaim = await prisma.interviewSession.updateMany({
+      where: {
+        id: session.id,
+        OR: [
+          { recordingRoomSid: null },
+          { recordingRoomSid: { not: roomSid } },
+        ],
+      },
+      data: {
+        recordingRoomSid: roomSid,
+        recordingEgressId: null,
+        recordingObjectKey: null,
+      },
+    });
+    if (recordingClaim.count === 0) {
+      return joinResponse(jwt, roomName, session.id, template.maxDurationMinutes, template.questions.length);
+    }
+
     try {
-      const egressId = await startRecording(roomName, session.id);
+      const egressId = await startRecording(roomName, session.id, roomSid);
       if (egressId) {
-        await prisma.interviewSession.update({
-          where: { id: session.id },
+        await prisma.interviewSession.updateMany({
+          where: { id: session.id, recordingRoomSid: roomSid },
           data: { recordingEgressId: egressId },
         });
       }
     } catch (error) {
+      await prisma.interviewSession.updateMany({
+        where: { id: session.id, recordingRoomSid: roomSid },
+        data: { recordingRoomSid: null, recordingEgressId: null },
+      });
       await prisma.sessionEvent.create({
         data: {
           sessionId: session.id,
@@ -193,15 +217,25 @@ export async function POST(
     }
   }
 
+  return joinResponse(jwt, roomName, session.id, template.maxDurationMinutes, template.questions.length);
+}
+
+function joinResponse(
+  jwt: string,
+  roomName: string,
+  sessionId: string,
+  maxDurationMinutes: number,
+  questionCount: number,
+) {
   return NextResponse.json(
     {
       ok: true,
       token: jwt,
       serverUrl: clientEnv.livekitUrl,
       roomName,
-      sessionId: session.id,
-      maxDurationSeconds: template.maxDurationMinutes * 60,
-      questionCount: template.questions.length,
+      sessionId,
+      maxDurationSeconds: maxDurationMinutes * 60,
+      questionCount,
     },
     { headers: { "Cache-Control": "no-store" } },
   );

@@ -14,19 +14,26 @@ const isPublicRoute = createRouteMatcher([
   "/api/interview/(.*)",
   "/api/webhooks/(.*)",
   "/api/internal/(.*)", // guarded by INTERNAL_API_SECRET, not by session auth
+  "/api/cron/(.*)", // guarded by CRON_SECRET, not by session auth
 ]);
 
-export default clerkMiddleware(async (auth, req) => {
-  if (isPublicRoute(req)) return NextResponse.next();
+export default clerkMiddleware(
+  async (auth, req) => {
+    if (isPublicRoute(req)) return NextResponse.next();
 
-  // `auth.protect()` answers a signed-out page request with a 404 to hide the
-  // route's existence. For a product where /dashboard is public knowledge that
-  // is just a confusing dead end, so redirect to sign-in explicitly.
-  const { userId, redirectToSignIn } = await auth();
-  if (!userId) return redirectToSignIn({ returnBackUrl: req.url });
+    // `auth.protect()` answers a signed-out page request with a 404 to hide the
+    // route's existence. For a product where /dashboard is public knowledge that
+    // is just a confusing dead end, so redirect to sign-in explicitly.
+    const { userId, redirectToSignIn } = await auth();
+    if (!userId) return redirectToSignIn({ returnBackUrl: req.url });
 
-  return NextResponse.next();
-});
+    return NextResponse.next();
+  },
+  // This workstation's NTP traffic is blocked and its clock is about 18 seconds
+  // behind Clerk. Tolerate that only in local development; production retains
+  // Clerk's stricter default verification window.
+  process.env.NODE_ENV === "development" ? { clockSkewInMs: 30_000 } : {},
+);
 
 export const config = {
   matcher: [

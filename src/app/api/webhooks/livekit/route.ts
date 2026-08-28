@@ -1,12 +1,9 @@
 import { InterviewStatus } from "@prisma/client";
+import { EgressStatus } from "livekit-server-sdk";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { recordingPublicUrl, stopRecording, webhookReceiver } from "@/lib/livekit";
-import { evaluateSession } from "@/lib/ai/evaluate";
-import { sendReportReadyNotice } from "@/lib/email";
-import { clientEnv } from "@/lib/env";
-import { recoverFallbackTranscript } from "@/server/fallback-transcript";
-import { readTemplateSnapshot } from "@/server/template-snapshot";
+import { stopRecording, webhookReceiver } from "@/lib/livekit";
+import { enqueueBackgroundJob, JOB_EVALUATE } from "@/server/background-jobs";
 import {
   claimWebhookEvent,
   completeWebhookEvent,
@@ -15,8 +12,6 @@ import {
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-// Evaluation runs in `after()`, but the platform still needs a generous ceiling.
-export const maxDuration = 300;
 
 /**
  * LiveKit webhook receiver. Signature-verified, idempotent via WebhookEvent.
@@ -79,8 +74,11 @@ export async function POST(req: Request) {
     }
 
     case "egress_ended": {
-      const egressId = event.egressInfo?.egressId;
-      if (egressId) await attachRecording(egressId);
+      const info = event.egressInfo;
+      const objectKey = info?.fileResults[0]?.filename;
+      if (info?.egressId && info.status === EgressStatus.EGRESS_COMPLETE && objectKey) {
+        await attachRecording(info.egressId, objectKey);
+      }
       break;
     }
 
@@ -113,9 +111,8 @@ async function markAgent(roomName: string, identity: string) {
 }
 
 /**
- * Room closed -> stop recording, compute duration, run evaluation, notify the
- * recruiter. Each step is independently guarded so a failure late in the chain
- * cannot roll back progress made earlier.
+ * Room closed -> stop recording, compute duration, and durably enqueue
+ * evaluation. The webhook stays short; the database job survives process loss.
  */
 async function finishSession(roomName: string, roomSid?: string) {
   const session = await prisma.interviewSession.findUnique({
@@ -162,37 +159,13 @@ async function finishSession(roomName: string, roomSid?: string) {
     data: {
       endedAt: session.endedAt ?? endedAt,
       durationSec: session.durationSec ?? durationSec,
-      recordingUrl: session.recordingUrl ?? recordingPublicUrl(session.id),
     },
   });
 
-  await recoverFallbackTranscript(session.id);
-  const outcome = await evaluateSession({ sessionId: session.id });
-
-  if (outcome.status === "READY" && session.createdBy?.email) {
-    const alreadyNotified = await prisma.emailLog.findFirst({
-      where: { sessionId: session.id, template: "report_ready", error: null },
-      select: { id: true },
-    });
-    if (alreadyNotified) return;
-
-    const snapshot = readTemplateSnapshot(session.templateSnapshot);
-    await sendReportReadyNotice({
-      to: session.createdBy.email,
-      recruiterName: session.createdBy.name,
-      candidateName: session.candidateName,
-      roleTitle: snapshot?.roleTitle ?? session.template.roleTitle,
-      overallScore: outcome.overallScore,
-      recommendation: null,
-      reportUrl: `${clientEnv.appUrl}/dashboard/sessions/${session.id}`,
-      brandColor: session.organization.brandColor,
-      orgName: session.organization.name,
-      sessionId: session.id,
-    });
-  }
+  await enqueueBackgroundJob(session.id, JOB_EVALUATE);
 }
 
-async function attachRecording(egressId: string) {
+async function attachRecording(egressId: string, objectKey: string) {
   const session = await prisma.interviewSession.findFirst({
     where: { recordingEgressId: egressId },
     select: { id: true },
@@ -201,6 +174,6 @@ async function attachRecording(egressId: string) {
 
   await prisma.interviewSession.update({
     where: { id: session.id },
-    data: { recordingUrl: recordingPublicUrl(session.id) },
+    data: { recordingObjectKey: objectKey },
   });
 }
