@@ -10,6 +10,8 @@ import {
   WebhookReceiver,
   type VideoGrant,
 } from "livekit-server-sdk";
+import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { requireLiveKit, serverEnv } from "@/lib/env";
 
 /**
@@ -47,6 +49,7 @@ export function roomNameForSession(sessionId: string): string {
 export interface RoomJobContext {
   sessionId: string;
   templateId: string;
+  nextTranscriptIndex: number;
   candidateName: string;
   roleTitle: string;
   jobDescription: string;
@@ -85,11 +88,9 @@ export async function ensureInterviewRoom(
   job: RoomJobContext,
 ): Promise<{ sid: string }> {
   const svc = roomService();
-  try {
-    await svc.deleteRoom(roomName);
-  } catch {
-    // Room didn't exist yet or already closed.
-  }
+  const [existing] = await svc.listRooms([roomName]);
+  if (existing) return { sid: existing.sid };
+
   const room = await svc.createRoom({
     name: roomName,
     emptyTimeout: 300,
@@ -165,13 +166,14 @@ export async function observerToken(opts: {
 export async function startRecording(
   roomName: string,
   sessionId: string,
+  roomSid: string,
 ): Promise<string | null> {
   const env = serverEnv();
   if (!env.S3_BUCKET || !env.S3_ACCESS_KEY || !env.S3_SECRET_KEY) return null;
 
   const output = new EncodedFileOutput({
     fileType: EncodedFileType.MP4,
-    filepath: `sessions/${sessionId}/recording.mp4`,
+    filepath: `sessions/${sessionId}/${roomSid}.mp4`,
     output: {
       case: "s3",
       value: new S3Upload({
@@ -199,17 +201,33 @@ export async function stopRecording(egressId: string): Promise<void> {
   }
 }
 
-export function recordingPublicUrl(sessionId: string): string | null {
-  const base = serverEnv().RECORDINGS_PUBLIC_BASE_URL;
-  if (!base) return null;
-  return `${base.replace(/\/$/, "")}/sessions/${sessionId}/recording.mp4`;
+export async function recordingSignedUrl(objectKey: string): Promise<string> {
+  const env = serverEnv();
+  if (!env.S3_BUCKET || !env.S3_ACCESS_KEY || !env.S3_SECRET_KEY) {
+    throw new Error("Recording storage is not configured");
+  }
+  const client = new S3Client({
+    region: env.S3_REGION ?? "us-east-1",
+    credentials: {
+      accessKeyId: env.S3_ACCESS_KEY,
+      secretAccessKey: env.S3_SECRET_KEY,
+    },
+    ...(env.S3_ENDPOINT ? { endpoint: env.S3_ENDPOINT, forcePathStyle: true } : {}),
+  });
+  return getSignedUrl(
+    client,
+    new GetObjectCommand({ Bucket: env.S3_BUCKET, Key: objectKey }),
+    { expiresIn: 600 },
+  );
 }
 
 /** Force-closes a room, e.g. when the duration cap is hit. */
-export async function closeRoom(roomName: string): Promise<void> {
+export async function closeRoom(roomName: string): Promise<boolean> {
   try {
     await roomService().deleteRoom(roomName);
+    return true;
   } catch {
     // Already gone.
+    return false;
   }
 }

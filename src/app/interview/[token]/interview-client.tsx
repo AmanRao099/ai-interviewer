@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { LiveKitRoom } from "@livekit/components-react";
 import "@livekit/components-styles";
 import { Button, Card, CardBody } from "@/components/ui";
@@ -41,8 +41,33 @@ export function InterviewClient({
     serverUrl: string;
     maxDurationSeconds: number;
   } | null>(null);
+  const intentionalEnd = useRef(false);
 
   const brand = session.organization.brandColor;
+
+  const finishSuccessfully = useCallback(() => {
+    intentionalEnd.current = true;
+    setPhase("done");
+  }, []);
+
+  const handleDisconnected = useCallback(async () => {
+    if (intentionalEnd.current) return;
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      try {
+        const response = await fetch(`/api/interview/${token}`, { cache: "no-store" });
+        const data = (await response.json()) as { ok?: boolean; reason?: string };
+        if (data.reason === "already_completed") {
+          finishSuccessfully();
+          return;
+        }
+      } catch {
+        // Retry briefly while the room-finished webhook commits finalization.
+      }
+    }
+    setError("The connection ended before completion was confirmed. Recheck your network and rejoin; your saved responses will be preserved.");
+    setPhase("error");
+  }, [finishSuccessfully, token]);
 
   const join = useCallback(
     async (check: DeviceCheckResult) => {
@@ -91,9 +116,9 @@ export function InterviewClient({
         token={connection.token}
         serverUrl={connection.serverUrl}
         connect
-        audio
+          audio={{ echoCancellation: true, noiseSuppression: true, autoGainControl: true }}
         video
-        onDisconnected={() => setPhase("done")}
+        onDisconnected={() => void handleDisconnected()}
         onError={(e) => {
           setError(e.message);
           setPhase("error");
@@ -103,7 +128,6 @@ export function InterviewClient({
           token={token}
           session={session}
           maxDurationSeconds={connection.maxDurationSeconds}
-          onEnded={() => setPhase("done")}
         />
       </LiveKitRoom>
     );

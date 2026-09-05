@@ -30,7 +30,6 @@ const serverSchema = z.object({
   S3_ACCESS_KEY: z.string().optional(),
   S3_SECRET_KEY: z.string().optional(),
   S3_ENDPOINT: z.string().optional(),
-  RECORDINGS_PUBLIC_BASE_URL: z.string().url().optional(),
 
   OPENAI_API_KEY: z.string().min(1).optional(),
   ANTHROPIC_API_KEY: z.string().min(1).optional(),
@@ -42,14 +41,15 @@ const serverSchema = z.object({
   GROQ_REASONING_MODEL: z.string().default("qwen/qwen3.6-27b"),
   // Defaults to google because its free tier needs no credit card.
   EVALUATION_PROVIDER: z.enum(["google", "anthropic", "openai", "groq"]).default("google"),
-  EVALUATION_MODEL: z.string().default("gemini-2.5-flash"),
-  EVALUATION_FALLBACK_MODEL: z.string().default("gemini-2.0-flash"),
+  EVALUATION_MODEL: z.string().default("gemini-3.6-flash"),
+  EVALUATION_FALLBACK_MODEL: z.string().default("gemini-3.5-flash-lite"),
 
   RESEND_API_KEY: z.string().optional(),
   EMAIL_FROM: z.string().default("Interviews <onboarding@resend.dev>"),
 
   TOKEN_SIGNING_SECRET: z.string().min(32),
   INTERNAL_API_SECRET: z.string().min(16),
+  CRON_SECRET: z.string().min(16).optional(),
   INVITE_TTL_HOURS: z.coerce.number().int().positive().default(168),
 });
 

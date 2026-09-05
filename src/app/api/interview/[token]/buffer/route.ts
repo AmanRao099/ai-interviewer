@@ -30,7 +30,7 @@ export async function POST(
   { params }: { params: Promise<{ token: string }> },
 ) {
   const { token } = await params;
-  const result = await resolveInterviewToken(token);
+  const result = await resolveInterviewToken(token, { allowProcessing: true });
 
   // A completed session is a normal outcome for a late beacon — accept quietly
   // rather than making the browser retry.
@@ -50,20 +50,11 @@ export async function POST(
   const sessionId = result.session.id;
   const { buffer, flags } = parsed.data;
 
-  if (result.session.status !== InterviewStatus.IN_PROGRESS) {
+  if (
+    result.session.status !== InterviewStatus.IN_PROGRESS &&
+    result.session.status !== InterviewStatus.PROCESSING
+  ) {
     return NextResponse.json({ ok: true, ignored: true }, { status: 202 });
-  }
-
-  if (flags?.length) {
-    await prisma.integrityFlag.createMany({
-      data: flags.map((f) => ({
-        sessionId,
-        kind: f.kind,
-        atMs: f.atMs,
-        detail: f.detail ?? null,
-        severity: f.severity,
-      })),
-    });
   }
 
   await prisma.interviewSession.update({
@@ -74,6 +65,7 @@ export async function POST(
         turnCount: buffer.turns.length,
         flushedAt: new Date().toISOString(),
         turns: buffer.turns,
+        flags: flags ?? [],
       } as Prisma.InputJsonValue,
     },
   });

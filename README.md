@@ -12,10 +12,10 @@ Browser (candidate)                 LiveKit Cloud                Agent worker (N
         │                              │                             │
         │  WebRTC audio/video ─────────┤                             │ turns
         │                              │ room_finished               ▼
-        └── fallback transcript ──▶  Next.js API ◀── /api/internal/transcript
+        └── untrusted diagnostics ─▶ Next.js API ◀── /api/internal/transcript
                                         │
                                         ├── Postgres (Prisma)
-                                        └── evaluation (Claude / GPT) ──▶ EvaluationReport
+                                        └── durable jobs + evaluation ──▶ EvaluationReport
 ```
 
 Two processes:
@@ -33,7 +33,7 @@ Two processes:
 | Evaluation is post-hoc, not live | The agent conducts; a separate pass judges. Scoring can then be re-run, audited, and version-pinned without re-interviewing anyone. |
 | `expectedRubric` never leaves the server | The agent is never given the ideal answer, so it cannot leak it under any prompt. |
 | Overall score computed in code, not by the model | Models judge competencies well and do arithmetic badly. The weighted roll-up and the recommendation threshold are deterministic. |
-| Browser keeps its own transcript buffer | A dead agent process must not erase an interview a candidate already sat through. |
+| Browser buffer is untrusted diagnostics | Candidate-controlled browser turns and flags are retained for incident review but never merged into the authoritative transcript or scored. |
 
 ## Setup
 
@@ -101,8 +101,8 @@ secret in `CLERK_WEBHOOK_SECRET`.
 pointing at `https://<your-host>/api/webhooks/livekit`. `room_finished` is what triggers
 evaluation, so this is not optional.
 
-**Recording (optional)** — configure S3/R2 credentials for LiveKit Egress. Without them the
-interview still runs and is transcribed; only video playback is missing.
+**Recording (optional)** — configure a private S3/R2 bucket for LiveKit Egress. Playback is
+organization-authorized and uses short-lived signed URLs; do not expose the bucket publicly.
 
 **Resend (optional)** — without `RESEND_API_KEY`, invites are created but not emailed. The
 UI shows a copyable link, so nothing is blocked.
@@ -131,8 +131,8 @@ For local development, LiveKit Cloud cannot reach `localhost` webhooks — use a
    the LiveKit room stamped with the job context and returns a scoped access token.
 4. The agent worker picks up the job, reads the room metadata, and conducts the interview.
    Turns stream to `/api/internal/transcript`.
-5. Room closes → `room_finished` webhook → `evaluateSession` → `EvaluationReport` with
-   per-question scores, evidence quotes, and a recommendation.
+5. Room closes → `room_finished` webhook → durable database job → `evaluateSession` →
+   `EvaluationReport` with per-question scores, verified quotes, and a recommendation.
 6. Recruiter reads the report at `/dashboard/sessions/[id]` with video ⇄ transcript sync.
 
 ## Commands
@@ -150,7 +150,9 @@ For local development, LiveKit Cloud cannot reach `localhost` webhooks — use a
 ## Deployment
 
 **App** — Vercel or any Node host. Set every variable from `.env.example`. `npm run build`
-runs `prisma generate` first.
+runs `prisma generate` first. Run `npm run db:deploy` before starting the new release. Vercel
+uses `vercel.json` to process durable jobs every minute. On another host, call
+`GET /api/cron/jobs` every minute with `Authorization: Bearer <CRON_SECRET>`.
 
 **Agent worker** — *not* serverless. It holds long-lived WebRTC and WebSocket connections, so
 it needs a persistent process (Render, Fly, Railway, ECS, a VM). Deploy the `agent/` directory,

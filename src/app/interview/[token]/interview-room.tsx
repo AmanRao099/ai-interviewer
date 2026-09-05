@@ -1,51 +1,33 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   BarVisualizer,
   isTrackReference,
   RoomAudioRenderer,
   useLocalParticipant,
-  useRoomContext,
   useTranscriptions,
   useVoiceAssistant,
   VideoTrack,
   useTracks,
   type TrackReference,
 } from "@livekit/components-react";
-import { RoomEvent, Track } from "livekit-client";
+import { Track } from "livekit-client";
 import { Button } from "@/components/ui";
 import { cn, formatDuration } from "@/lib/utils";
 import type { CandidateView } from "@/server/interview-access";
+import { updateLiveTurns, type LiveTurn } from "@/lib/live-transcript";
 
-type Turn = {
-  speaker: "AGENT" | "CANDIDATE" | "SYSTEM";
-  text: string;
-  startMs: number;
-};
-
-/**
- * The live interview surface. Rendered inside `<LiveKitRoom>`, so every hook
- * here has room context.
- *
- * Two independent transcript paths run at once:
- *   1. The agent worker writes authoritative turns server-side.
- *   2. This component mirrors what it hears into a local buffer and flushes it
- *      to /buffer on a heartbeat and on unload.
- * Path 2 exists solely so a dead agent process cannot erase the interview.
- */
+/** LiveKit provides both speakers' streaming transcripts and the agent persists final turns. */
 export function InterviewRoom({
   token,
   session,
   maxDurationSeconds,
-  onEnded,
 }: {
   token: string;
   session: CandidateView;
   maxDurationSeconds: number;
-  onEnded: () => void;
 }) {
-  const room = useRoomContext();
   const { state: agentState, audioTrack } = useVoiceAssistant();
   const { localParticipant } = useLocalParticipant();
   const transcriptions = useTranscriptions();
@@ -53,13 +35,13 @@ export function InterviewRoom({
   const [startedAt] = useState(() => Date.now());
   const [elapsed, setElapsed] = useState(0);
   const [ending, setEnding] = useState(false);
+  const [endError, setEndError] = useState<string | null>(null);
   const [showTranscript, setShowTranscript] = useState(true);
 
+  const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   const brand = session.organization.brandColor;
 
   const cameraTracks = useTracks([{ source: Track.Source.Camera, withPlaceholder: false }]);
-  // `withPlaceholder: false` still widens to the placeholder union — narrow it
-  // so `VideoTrack` gets a reference that definitely has a publication.
   const localVideo = cameraTracks.find(
     (t) => t.participant.isLocal && isTrackReference(t),
   ) as TrackReference | undefined;
@@ -72,24 +54,32 @@ export function InterviewRoom({
     return () => clearInterval(id);
   }, [startedAt]);
 
-  // --- Turns derived from LiveKit text streams -----------------------------
-  const turns: Turn[] = useMemo(
-    () =>
-      transcriptions.map((t) => ({
-        speaker:
-          t.participantInfo.identity === localParticipant?.identity
-            ? ("CANDIDATE" as const)
-            : ("AGENT" as const),
-        text: t.text,
-        startMs: Math.max(0, t.streamInfo.timestamp - startedAt),
-      })),
-    [transcriptions, localParticipant?.identity, startedAt],
-  );
+  // Use the same transcription stream the voice agent hears. Mixing browser
+  // recognition completion times with agent timestamps shifts answers forward.
+  const [transcriptSnapshot, setTranscriptSnapshot] = useState(() => ({
+    source: transcriptions,
+    identity: localParticipant?.identity,
+    turns: updateLiveTurns([], transcriptions, localParticipant?.identity, startedAt),
+  }));
+  if (transcriptSnapshot.source !== transcriptions || transcriptSnapshot.identity !== localParticipant?.identity) {
+    setTranscriptSnapshot({
+      source: transcriptions,
+      identity: localParticipant?.identity,
+      turns: updateLiveTurns(transcriptSnapshot.turns, transcriptions, localParticipant?.identity, startedAt),
+    });
+  }
+  const turns = transcriptSnapshot.turns;
 
-  const turnsRef = useRef<Turn[]>([]);
+  const turnsRef = useRef<LiveTurn[]>([]);
+  const hardCapRequested = useRef(false);
   useEffect(() => {
-    turnsRef.current = turns;
+    turnsRef.current = turns.filter((turn) => turn.text.trim());
   }, [turns]);
+
+  // Auto-scroll to latest speech
+  useEffect(() => {
+    transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [turns, agentState]);
 
   // --- Fallback buffer flush ----------------------------------------------
   useEffect(() => {
@@ -127,20 +117,25 @@ export function InterviewRoom({
     };
   }, [token]);
 
-  // --- Room lifecycle ------------------------------------------------------
-  useEffect(() => {
-    const handleDisconnect = () => onEnded();
-    room.on(RoomEvent.Disconnected, handleDisconnect);
-    return () => {
-      room.off(RoomEvent.Disconnected, handleDisconnect);
-    };
-  }, [room, onEnded]);
+  const requestCompletion = useCallback(async () => {
+    if (ending) return;
+    setEnding(true);
+    setEndError(null);
+    try {
+      const response = await fetch(`/api/interview/${token}/complete`, { method: "POST" });
+      if (!response.ok) throw new Error("The server could not confirm completion. Please try again.");
+    } catch (error) {
+      setEnding(false);
+      setEndError(error instanceof Error ? error.message : "Could not end the interview.");
+    }
+  }, [ending, token]);
 
   // --- Hard cap ------------------------------------------------------------
   useEffect(() => {
-    if (elapsed < maxDurationSeconds) return;
-    void room.disconnect();
-  }, [elapsed, maxDurationSeconds, room]);
+    if (elapsed < maxDurationSeconds || hardCapRequested.current) return;
+    hardCapRequested.current = true;
+    void requestCompletion();
+  }, [elapsed, maxDurationSeconds, requestCompletion]);
 
   const remaining = Math.max(0, maxDurationSeconds - elapsed);
   const lowTime = remaining < 120;
@@ -173,15 +168,18 @@ export function InterviewRoom({
             variant="danger"
             size="sm"
             loading={ending}
-            onClick={() => {
-              setEnding(true);
-              void room.disconnect();
-            }}
+            onClick={() => void requestCompletion()}
           >
             End interview
           </Button>
         </div>
       </header>
+
+      {endError && (
+        <p className="bg-rose-950 px-5 py-2 text-center text-sm text-rose-200" role="alert">
+          {endError}
+        </p>
+      )}
 
       <main className="grid flex-1 grid-cols-1 gap-4 overflow-hidden p-4 lg:grid-cols-[1fr_360px]">
         <div className="grid min-h-0 grid-rows-[1fr_auto] gap-4">
@@ -226,7 +224,7 @@ export function InterviewRoom({
           </div>
         </div>
 
-        {/* Live transcript — the fallback surface candidates can read if audio fails */}
+        {/* Live transcript with real-time streaming feedback */}
         <aside
           className={cn(
             "flex min-h-0 flex-col rounded-2xl bg-slate-900",
@@ -234,7 +232,10 @@ export function InterviewRoom({
           )}
         >
           <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
-            <h2 className="text-sm font-medium">Live transcript</h2>
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-medium">Live transcript</h2>
+              <span className="size-1.5 rounded-full bg-emerald-400 animate-pulse" />
+            </div>
             <button
               onClick={() => setShowTranscript((v) => !v)}
               className="text-xs text-white/50 hover:text-white lg:hidden"
@@ -246,22 +247,34 @@ export function InterviewRoom({
           <div className="flex-1 space-y-3 overflow-y-auto px-4 py-3">
             {turns.length === 0 ? (
               <p className="text-sm text-white/40">
-                The interviewer will begin shortly. Your words appear here as you speak.
+                The interviewer will begin shortly. Your words appear here live as you speak.
               </p>
             ) : (
-              turns.map((turn, i) => (
-                <div key={i} className="text-sm">
-                  <span
-                    className={cn(
-                      "mb-0.5 block text-xs font-medium",
-                      turn.speaker === "AGENT" ? "text-white/50" : "text-brand-300",
-                    )}
-                  >
-                    {turn.speaker === "AGENT" ? "Interviewer" : "You"}
-                  </span>
-                  <p className="text-white/85">{turn.text}</p>
-                </div>
-              ))
+              <>
+                {turns.filter((turn) => turn.text.trim()).map((turn) => (
+                  <div key={turn.id} className="text-sm">
+                    <span
+                      className={cn(
+                        "mb-0.5 block text-xs font-medium",
+                        turn.speaker === "AGENT" ? "text-indigo-300" : "text-emerald-400",
+                      )}
+                    >
+                      {turn.speaker === "AGENT" ? "Interviewer" : "You"}
+                    </span>
+                    <p className="text-white/90 leading-relaxed">{turn.text}</p>
+                  </div>
+                ))}
+
+                {/* Agent speaking indicator when speech has started */}
+                {agentState === "speaking" && (
+                  <div className="flex items-center gap-2 py-1 text-xs text-indigo-300 animate-pulse">
+                    <span className="size-2 rounded-full bg-indigo-400 animate-ping" />
+                    <span>Interviewer speaking…</span>
+                  </div>
+                )}
+
+                <div ref={transcriptEndRef} />
+              </>
             )}
           </div>
         </aside>

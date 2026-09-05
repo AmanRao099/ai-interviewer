@@ -87,14 +87,16 @@ export function primaryModel(): LanguageModel {
  * schema validation — a single provider outage must not strand a candidate's
  * completed interview without a report.
  *
- * Prefers a different provider when one is configured. With only one key
- * present it falls back to a second model on the same provider, which still
- * rescues the common case: a transient overload or a malformed structured
- * response from one model.
+ * Prefers the configured EVALUATION_FALLBACK_MODEL, otherwise falls back to
+ * another configured provider.
  */
 export function fallbackModel(): LanguageModel | null {
   const env = serverEnv();
   const primary = env.EVALUATION_PROVIDER;
+
+  if (env.EVALUATION_FALLBACK_MODEL && env.EVALUATION_FALLBACK_MODEL !== env.EVALUATION_MODEL) {
+    return modelFor(primary, env.EVALUATION_FALLBACK_MODEL);
+  }
 
   const otherProvider = (["google", "anthropic", "openai", "groq"] as const).find(
     (p) => p !== primary && hasKey(p),
@@ -103,20 +105,19 @@ export function fallbackModel(): LanguageModel | null {
     return modelFor(otherProvider, defaultModelFor(otherProvider));
   }
 
-  if (env.EVALUATION_FALLBACK_MODEL === env.EVALUATION_MODEL) return null;
-  return modelFor(primary, env.EVALUATION_FALLBACK_MODEL);
+  return null;
 }
 
 function defaultModelFor(provider: Provider): string {
   switch (provider) {
     case "google":
-      return "gemini-2.5-flash";
+      return "gemini-3.6-flash";
     case "anthropic":
       return "claude-sonnet-5";
     case "openai":
       return "gpt-4o";
     case "groq":
-      return "llama-3.3-70b-versatile";
+      return "llama-3.1-8b-instant";
   }
 }
 

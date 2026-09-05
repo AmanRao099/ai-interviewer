@@ -280,7 +280,7 @@ model InterviewSession {
   candidateId    String
   createdById    String?
 
-  // Tokenized invite: /interview/[token]. Random 32-byte urlsafe value.
+  // Random lookup component only. The signed bearer is reconstructed server-side.
   token       String          @unique
   status      InterviewStatus @default(PENDING)
   expiresAt   DateTime
@@ -300,8 +300,11 @@ model InterviewSession {
   durationSec Int?
 
   // Artifacts
+  // Legacy only; new recordings use recordingObjectKey and signed playback.
   recordingUrl    String?
   recordingEgressId String?
+  recordingRoomSid String?
+  recordingObjectKey String?
   audioUrl        String?
   transcriptUrl   String?
   // Full transcript blob mirrored in Postgres for search + evaluation replay.
@@ -310,7 +313,10 @@ model InterviewSession {
   // Progress + resilience
   questionsAsked   Int     @default(0)
   questionsPlanned Int     @default(0)
-  // Client-side buffer flushed on disconnect so partial interviews still evaluate.
+  // Immutable interview definition captured when the invite is created.
+  // Null only for sessions created before snapshotting was introduced.
+  templateSnapshot Json?
+  // Untrusted client-side diagnostics. Never merged into the scored transcript.
   fallbackBuffer   Json?
   reconnectCount   Int     @default(0)
   failureReason    String?
@@ -324,6 +330,7 @@ model InterviewSession {
   report        EvaluationReport?
   integrityFlags IntegrityFlag[]
   events        SessionEvent[]
+  backgroundJobs BackgroundJob[]
 
   organization Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   template     InterviewTemplate @relation(fields: [templateId], references: [id], onDelete: Restrict)
@@ -518,4 +525,23 @@ model EmailLog {
 
   @@index([sessionId])
   @@index([to])
+}
+
+model BackgroundJob {
+  id        String   @id @default(cuid())
+  sessionId String
+  kind      String
+  status    String   @default("PENDING")
+  attempts  Int      @default(0)
+  runAfter  DateTime @default(now())
+  lockedAt  DateTime?
+  lastError String?
+
+  session InterviewSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([sessionId, kind])
+  @@index([status, runAfter])
 }

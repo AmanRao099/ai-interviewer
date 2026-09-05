@@ -1,4 +1,5 @@
 import "server-only";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 
 /**
@@ -60,14 +61,34 @@ export async function releaseQuota(organizationId: string): Promise<void> {
 }
 
 async function rollOverIfDue(organizationId: string) {
-  const org = await prisma.organization.findUniqueOrThrow({
-    where: { id: organizationId },
+  const now = new Date();
+  // The due-date predicate makes rollover a single-winner operation. A
+  // concurrent request cannot reset a counter after another request consumed.
+  await prisma.organization.updateMany({
+    where: { id: organizationId, quotaResetAt: { lte: now } },
+    data: { interviewsUsed: 0, quotaResetAt: nextResetDate(now) },
   });
 
-  if (org.quotaResetAt > new Date()) return org;
+  return prisma.organization.findUniqueOrThrow({ where: { id: organizationId } });
+}
 
-  return prisma.organization.update({
-    where: { id: organizationId },
-    data: { interviewsUsed: 0, quotaResetAt: nextResetDate(new Date()) },
+/** Reserve quota and create its interview in the same transaction. */
+export async function withQuotaReservation<T>(
+  organizationId: string,
+  create: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  return prisma.$transaction(async (tx) => {
+    const now = new Date();
+    await tx.organization.updateMany({
+      where: { id: organizationId, quotaResetAt: { lte: now } },
+      data: { interviewsUsed: 0, quotaResetAt: nextResetDate(now) },
+    });
+    const org = await tx.organization.findUniqueOrThrow({ where: { id: organizationId } });
+    const reserved = await tx.organization.updateMany({
+      where: { id: organizationId, interviewsUsed: { lt: org.monthlyQuota } },
+      data: { interviewsUsed: { increment: 1 } },
+    });
+    if (reserved.count === 0) throw new QuotaError(org.interviewsUsed, org.monthlyQuota);
+    return create(tx);
   });
 }

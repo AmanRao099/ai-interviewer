@@ -8,8 +8,8 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 300;
 
 /**
- * Manual / retry entrypoint for evaluation. Used by the agent worker when it
- * ends an interview cleanly, and by the dashboard's "regenerate report" action.
+ * Manual / retry entrypoint for already-finalized sessions. Live interview
+ * completion is owned exclusively by the LiveKit room_finished webhook.
  *
  * Guarded by a bearer secret rather than a user session because the agent
  * process has no user context.

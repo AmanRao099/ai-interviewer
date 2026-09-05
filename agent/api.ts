@@ -6,15 +6,21 @@ import type { PendingTurn } from "./types.js";
  * endpoints so the worker can be deployed anywhere without DB credentials.
  */
 
-const BASE = (process.env.APP_INTERNAL_URL ?? process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000").replace(/\/$/, "");
-const SECRET = process.env.INTERNAL_API_SECRET ?? "";
+function baseUrl(): string {
+  return (process.env.APP_INTERNAL_URL ?? process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000")
+    .replace(/\/$/, "");
+}
+
+function internalSecret(): string {
+  return process.env.INTERNAL_API_SECRET ?? "";
+}
 
 async function post(path: string, body: unknown): Promise<Response> {
-  return fetch(`${BASE}${path}`, {
+  return fetch(`${baseUrl()}${path}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${SECRET}`,
+      Authorization: `Bearer ${internalSecret()}`,
     },
     body: JSON.stringify(body),
   });
@@ -22,8 +28,8 @@ async function post(path: string, body: unknown): Promise<Response> {
 
 /**
  * Flushes buffered turns. Failures are logged, not thrown — losing a transcript
- * batch must never take down a live interview, and the browser fallback buffer
- * covers the gap.
+ * batch must never take down a live interview. The browser buffer remains
+ * untrusted diagnostic evidence and is never substituted into scored turns.
  */
 export async function flushTurns(
   sessionId: string,
@@ -42,21 +48,5 @@ export async function flushTurns(
   } catch (error) {
     console.error("[agent] transcript flush error", error);
     return false;
-  }
-}
-
-/**
- * Belt-and-braces evaluation trigger. The LiveKit `room_finished` webhook is
- * the primary path; this fires on a clean agent-initiated end so the report
- * starts generating without waiting for the room to time out.
- */
-export async function triggerEvaluation(sessionId: string): Promise<void> {
-  try {
-    const res = await post("/api/internal/evaluate", { sessionId });
-    if (!res.ok) {
-      console.error(`[agent] evaluation trigger failed: ${res.status}`);
-    }
-  } catch (error) {
-    console.error("[agent] evaluation trigger error", error);
   }
 }

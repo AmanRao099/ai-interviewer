@@ -11,8 +11,15 @@ import { prisma } from "@/lib/prisma";
 import { evaluationSchema, type Evaluation } from "@/lib/ai/schemas";
 import { fallbackModel, primaryModel, primaryModelId } from "@/lib/ai/provider";
 import { formatDuration } from "@/lib/utils";
+import { readTemplateSnapshot, snapshotTemplate } from "@/server/template-snapshot";
+import {
+  normalizeCompetencyScores,
+  sanitizeQuestionEvidence,
+  validateQuestionEvidence,
+  weightedOverall,
+} from "@/lib/ai/evaluation-integrity";
 
-export const EVAL_PROMPT_VERSION = "eval-2026-08-01";
+export const EVAL_PROMPT_VERSION = "eval-2026-08-27";
 
 const SYSTEM = `You are an impartial senior hiring panelist producing a structured assessment from an interview transcript.
 
@@ -58,12 +65,20 @@ export async function evaluateSession({
     where: { id: sessionId },
     include: {
       template: { include: { questions: { orderBy: { order: "asc" } } } },
-      turns: { orderBy: { index: "asc" } },
+      turns: { orderBy: [{ startMs: "asc" }, { index: "asc" }] },
       report: true,
     },
   });
 
   if (!session) throw new Error(`Session ${sessionId} not found`);
+  if (
+    session.status !== InterviewStatus.PROCESSING &&
+    session.status !== InterviewStatus.COMPLETED &&
+    session.status !== InterviewStatus.FAILED &&
+    session.status !== InterviewStatus.IN_PROGRESS
+  ) {
+    throw new Error(`Session ${sessionId} is not finalized`);
+  }
   if (session.report?.status === EvaluationStatus.READY) {
     return {
       reportId: session.report.id,
@@ -84,19 +99,30 @@ export async function evaluateSession({
   }
   const report = claim.report;
 
+  const endedAt = session.endedAt ?? new Date();
+  const durationSec = session.durationSec ?? (session.startedAt
+    ? Math.max(1, Math.round((endedAt.getTime() - session.startedAt.getTime()) / 1000))
+    : null);
+
   await prisma.interviewSession.update({
     where: { id: sessionId },
-    data: { status: InterviewStatus.PROCESSING },
+    data: {
+      status: InterviewStatus.PROCESSING,
+      endedAt,
+      durationSec,
+    },
   });
 
   const transcript = renderTranscript(session.turns);
-  const candidateWords = session.turns
-    .filter((t) => t.speaker === Speaker.CANDIDATE)
-    .reduce((n, t) => n + t.text.split(/\s+/).length, 0);
+  const candidateTurns = session.turns.filter((t) => t.speaker === Speaker.CANDIDATE);
+  const candidateWords = candidateTurns.reduce(
+    (n, t) => n + t.text.split(/\s+/).filter(Boolean).length,
+    0,
+  );
 
   // Below this there is nothing to assess; fabricating scores would be worse
   // than admitting the interview did not happen.
-  if (candidateWords < 40) {
+  if (candidateWords < 15 && candidateTurns.length < 2) {
     const failed = await prisma.evaluationReport.update({
       where: { id: report.id },
       data: {
@@ -111,14 +137,14 @@ export async function evaluateSession({
     return { reportId: failed.id, status: EvaluationStatus.FAILED, overallScore: null };
   }
 
+  const interview = readTemplateSnapshot(session.templateSnapshot) ?? snapshotTemplate(session.template);
   const prompt = buildEvaluationPrompt({
-    candidateName: session.candidateName,
-    roleTitle: session.template.roleTitle,
-    seniority: session.template.seniority,
-    jobDescription: session.template.jobDescription,
-    requiredSkills: session.template.requiredSkills,
-    competencies: session.template.competencies,
-    questions: session.template.questions.map((q) => ({
+    roleTitle: interview.roleTitle,
+    seniority: interview.seniority,
+    jobDescription: interview.jobDescription,
+    requiredSkills: interview.requiredSkills,
+    competencies: interview.competencies as Prisma.JsonValue,
+    questions: interview.questions.map((q) => ({
       order: q.order,
       prompt: q.prompt,
       expectedRubric: q.expectedRubric,
@@ -146,6 +172,7 @@ export async function evaluateSession({
     evaluation = result.object;
     usage = result.usage ?? {};
   } catch (primaryError) {
+    console.error("[evaluateSession] Primary model error:", primaryError);
     const fb = fallbackModel();
     if (!fb) {
       const failed = await prisma.evaluationReport.update({
@@ -175,6 +202,7 @@ export async function evaluateSession({
       usage = result.usage ?? {};
       usedModel = "fallback";
     } catch (fallbackError) {
+      console.error("[evaluateSession] Fallback model error:", fallbackError);
       const failed = await prisma.evaluationReport.update({
         where: { id: report.id },
         data: {
@@ -190,14 +218,36 @@ export async function evaluateSession({
     }
   }
 
-  // The model is good at judging each competency and bad at arithmetic, so the
-  // headline number and verdict are computed here, not trusted from the output.
-  const overall = weightedOverall(evaluation);
+  let competencyScores: Evaluation["competencyScores"];
+  let questionEvaluations: Evaluation["questionEvaluations"];
+  try {
+    competencyScores = normalizeCompetencyScores(evaluation.competencyScores, interview.competencies);
+    questionEvaluations = sanitizeQuestionEvidence(
+      evaluation.questionEvaluations,
+      interview.questions,
+      session.turns,
+    );
+    validateQuestionEvidence(questionEvaluations, interview.questions, session.turns);
+  } catch (error) {
+    const reason = `Invalid evaluation evidence: ${errorMessage(error)}`;
+    const failed = await prisma.evaluationReport.update({
+      where: { id: report.id },
+      data: { status: EvaluationStatus.FAILED, failureReason: reason },
+    });
+    await prisma.interviewSession.update({
+      where: { id: sessionId },
+      data: { status: InterviewStatus.FAILED, failureReason: reason },
+    });
+    return { reportId: failed.id, status: EvaluationStatus.FAILED, overallScore: null };
+  }
+
+  // Keys, labels, and weights come from the immutable session snapshot. The
+  // model contributes scores and rationale only.
+  const overall = weightedOverall(competencyScores);
   const recommendation = recommendationFor(overall);
 
-  const questionSpecByOrder = new Map(
-    session.template.questions.map((q) => [q.order, q]),
-  );
+  const currentQuestionIds = new Set(session.template.questions.map((question) => question.id));
+  const questionSpecByOrder = new Map(interview.questions.map((q) => [q.order, q]));
 
   const saved = await prisma.$transaction(async (tx) => {
     await tx.questionEvaluation.deleteMany({ where: { reportId: report.id } });
@@ -210,8 +260,8 @@ export async function evaluateSession({
         communicationScore: evaluation.communicationScore,
         technicalScore: evaluation.technicalScore,
         problemSolvingScore: evaluation.problemSolvingScore,
-        cultureFitScore: evaluation.cultureFitScore,
-        confidenceScore: evaluation.confidenceScore,
+        cultureFitScore: null,
+        confidenceScore: null,
         recommendation,
         modelConfidence: evaluation.modelConfidence,
         summary: evaluation.summary,
@@ -219,7 +269,7 @@ export async function evaluateSession({
         improvements: evaluation.improvements,
         redFlags: evaluation.redFlags,
         suggestedFollowUps: evaluation.suggestedFollowUps,
-        competencyScores: evaluation.competencyScores as unknown as Prisma.InputJsonValue,
+        competencyScores: competencyScores as unknown as Prisma.InputJsonValue,
         model: usedModel,
         promptVersion: EVAL_PROMPT_VERSION,
         inputTokens: usage.inputTokens ?? null,
@@ -230,16 +280,16 @@ export async function evaluateSession({
       },
     });
 
-    if (evaluation.questionEvaluations.length > 0) {
+    if (questionEvaluations.length > 0) {
       await tx.questionEvaluation.createMany({
-        data: evaluation.questionEvaluations.map((qe) => {
+        data: questionEvaluations.map((qe) => {
           const spec = questionSpecByOrder.get(qe.order);
           const span = spanForQuestion(session.turns, qe.candidateAnswer);
           return {
             reportId: report.id,
-            questionSpecId: spec?.id ?? null,
+            questionSpecId: spec && currentQuestionIds.has(spec.id) ? spec.id : null,
             order: qe.order,
-            questionText: qe.questionText,
+            questionText: spec?.prompt ?? qe.questionText,
             candidateAnswer: qe.candidateAnswer,
             expectedRubric: spec?.expectedRubric ?? "",
             score: qe.score,
@@ -343,7 +393,6 @@ function renderTranscript(turns: TurnLike[]): string {
 }
 
 function buildEvaluationPrompt(input: {
-  candidateName: string;
   roleTitle: string;
   seniority: string;
   jobDescription: string;
@@ -369,7 +418,6 @@ function buildEvaluationPrompt(input: {
     .join("\n\n");
 
   return [
-    `Candidate: ${input.candidateName}`,
     `Role: ${input.roleTitle} (${input.seniority})`,
     input.durationSec ? `Interview length: ${formatDuration(input.durationSec * 1000)}` : "",
     `Required skills: ${input.requiredSkills.join(", ") || "not specified"}`,
@@ -390,18 +438,6 @@ function buildEvaluationPrompt(input: {
   ]
     .filter(Boolean)
     .join("\n");
-}
-
-/** Weighted mean of competency scores, clamped to the 1-10 scale. */
-function weightedOverall(evaluation: Evaluation): number {
-  const scores = evaluation.competencyScores;
-  if (scores.length === 0) return round1(evaluation.overallScore);
-
-  const totalWeight = scores.reduce((sum, c) => sum + (c.weight || 1), 0);
-  if (totalWeight <= 0) return round1(evaluation.overallScore);
-
-  const weighted = scores.reduce((sum, c) => sum + c.score * (c.weight || 1), 0);
-  return round1(Math.min(10, Math.max(1, weighted / totalWeight)));
 }
 
 function recommendationFor(overall: number) {
@@ -441,10 +477,6 @@ function spanForQuestion(
     startMs: best.turn.startMs,
     endMs: best.turn.endMs ?? best.turn.startMs + 30_000,
   };
-}
-
-function round1(n: number): number {
-  return Math.round(n * 10) / 10;
 }
 
 function errorMessage(error: unknown): string {

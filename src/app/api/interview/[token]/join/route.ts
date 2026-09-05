@@ -9,12 +9,14 @@ import {
 } from "@/server/interview-access";
 import {
   candidateToken,
+  closeRoom,
   ensureInterviewRoom,
   roomNameForSession,
   startRecording,
   type RoomJobContext,
 } from "@/lib/livekit";
 import { clientEnv, isLiveKitConfigured } from "@/lib/env";
+import { readTemplateSnapshot, snapshotTemplate } from "@/server/template-snapshot";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -50,7 +52,7 @@ export async function POST(
   }
 
   const session = result.session;
-  const template = session.template;
+  const template = readTemplateSnapshot(session.templateSnapshot) ?? snapshotTemplate(session.template);
 
   if (template.questions.length === 0) {
     return NextResponse.json(
@@ -72,10 +74,19 @@ export async function POST(
   }
 
   const roomName = session.livekitRoomName ?? roomNameForSession(session.id);
+  const lastTurn = await prisma.transcriptTurn.aggregate({
+    where: { sessionId: session.id },
+    _max: { index: true },
+  });
+  const isRejoin = session.status === InterviewStatus.IN_PROGRESS;
+  // Reserve a disjoint index range for any replacement agent. This remains
+  // collision-safe even if the previous worker's final flush arrives late.
+  const transcriptRunFloor = isRejoin ? (session.reconnectCount + 1) * 1_000_000 : 0;
 
   const job: RoomJobContext = {
     sessionId: session.id,
-    templateId: template.id,
+    templateId: template.templateId,
+    nextTranscriptIndex: Math.max((lastTurn._max.index ?? -1) + 1, transcriptRunFloor),
     candidateName: session.candidateName,
     roleTitle: template.roleTitle,
     jobDescription: template.jobDescription.slice(0, 6000),
@@ -117,8 +128,6 @@ export async function POST(
     );
   }
 
-  const isRejoin = session.status === InterviewStatus.IN_PROGRESS;
-
   // Token lifetime = hard cap + 10 minutes of slack for device hiccups.
   const ttl = template.maxDurationMinutes * 60 + 600;
   const jwt = await candidateToken({
@@ -131,8 +140,11 @@ export async function POST(
   const forwarded = req.headers.get("x-forwarded-for");
   const ip = forwarded?.split(",")[0]?.trim() ?? "unknown";
 
-  await prisma.interviewSession.update({
-    where: { id: session.id },
+  const joined = await prisma.interviewSession.updateMany({
+    where: {
+      id: session.id,
+      status: { in: [InterviewStatus.PENDING, InterviewStatus.IN_PROGRESS] },
+    },
     data: {
       status: InterviewStatus.IN_PROGRESS,
       livekitRoomName: roomName,
@@ -144,6 +156,13 @@ export async function POST(
       ...(isRejoin ? { reconnectCount: { increment: 1 } } : {}),
     },
   });
+  if (joined.count === 0) {
+    await closeRoom(roomName);
+    return NextResponse.json(
+      { ok: false, error: "This interview is no longer available." },
+      { status: 410 },
+    );
+  }
 
   await prisma.sessionEvent.create({
     data: {
@@ -153,17 +172,41 @@ export async function POST(
     },
   });
 
-  // Best-effort recording. Never fail the join over it.
-  if (template.recordVideo && !session.recordingEgressId) {
+  // Claim recording per room SID before starting egress. Concurrent join calls
+  // for the same room cannot start duplicates; a replacement room gets a new
+  // recording even when the previous room had an egress ID.
+  if (template.recordVideo) {
+    const recordingClaim = await prisma.interviewSession.updateMany({
+      where: {
+        id: session.id,
+        OR: [
+          { recordingRoomSid: null },
+          { recordingRoomSid: { not: roomSid } },
+        ],
+      },
+      data: {
+        recordingRoomSid: roomSid,
+        recordingEgressId: null,
+        recordingObjectKey: null,
+      },
+    });
+    if (recordingClaim.count === 0) {
+      return joinResponse(jwt, roomName, session.id, template.maxDurationMinutes, template.questions.length);
+    }
+
     try {
-      const egressId = await startRecording(roomName, session.id);
+      const egressId = await startRecording(roomName, session.id, roomSid);
       if (egressId) {
-        await prisma.interviewSession.update({
-          where: { id: session.id },
+        await prisma.interviewSession.updateMany({
+          where: { id: session.id, recordingRoomSid: roomSid },
           data: { recordingEgressId: egressId },
         });
       }
     } catch (error) {
+      await prisma.interviewSession.updateMany({
+        where: { id: session.id, recordingRoomSid: roomSid },
+        data: { recordingRoomSid: null, recordingEgressId: null },
+      });
       await prisma.sessionEvent.create({
         data: {
           sessionId: session.id,
@@ -174,15 +217,25 @@ export async function POST(
     }
   }
 
+  return joinResponse(jwt, roomName, session.id, template.maxDurationMinutes, template.questions.length);
+}
+
+function joinResponse(
+  jwt: string,
+  roomName: string,
+  sessionId: string,
+  maxDurationMinutes: number,
+  questionCount: number,
+) {
   return NextResponse.json(
     {
       ok: true,
       token: jwt,
       serverUrl: clientEnv.livekitUrl,
       roomName,
-      sessionId: session.id,
-      maxDurationSeconds: template.maxDurationMinutes * 60,
-      questionCount: template.questions.length,
+      sessionId,
+      maxDurationSeconds: maxDurationMinutes * 60,
+      questionCount,
     },
     { headers: { "Cache-Control": "no-store" } },
   );

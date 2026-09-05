@@ -102,8 +102,8 @@ export const questionEvaluationSchema = z.object({
     .describe("2-4 sentences tying the answer to the rubric. Cite what was present and what was missing."),
   evidenceQuotes: z
     .array(z.string())
-    .max(3)
-    .describe("Verbatim candidate quotes from the transcript that justify the score"),
+    .max(8)
+    .describe("Verbatim candidate quotes from the transcript that justify the score (up to 3 best quotes)"),
   answered: z
     .boolean()
     .describe("false if the question was never asked or the candidate did not respond"),
@@ -122,8 +122,6 @@ export const evaluationSchema = z.object({
   communicationScore: score,
   technicalScore: score,
   problemSolvingScore: score,
-  cultureFitScore: score,
-  confidenceScore: score.describe("Poise and conviction in delivery, not correctness"),
 
   recommendation: recommendationEnum,
   modelConfidence: z
@@ -135,15 +133,15 @@ export const evaluationSchema = z.object({
   summary: z
     .string()
     .describe("3-5 sentence hiring-manager summary. Specific, no filler, no restating the job description."),
-  strengths: z.array(z.string()).min(1).max(5).describe("Evidence-backed, concrete"),
-  improvements: z.array(z.string()).min(1).max(5),
+  strengths: z.array(z.string()).min(1).max(8).describe("Evidence-backed, concrete"),
+  improvements: z.array(z.string()).min(1).max(8),
   redFlags: z
     .array(z.string())
-    .max(5)
+    .max(8)
     .describe("Empty array if none. Only substantive concerns, never speculation about the person."),
   suggestedFollowUps: z
     .array(z.string())
-    .max(5)
+    .max(8)
     .describe("Questions a human interviewer should ask in the next round"),
 
   competencyScores: z.array(competencyScoreSchema).min(1),

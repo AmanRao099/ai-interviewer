@@ -155,8 +155,12 @@ export function InterviewBuilder({ existing }: { existing?: SaveTemplateInput & 
     });
   };
 
+  const skillCount = skills().length;
   const canGenerate =
-    form.roleTitle.trim().length > 1 && form.jobDescription.trim().length >= 80 && !generating;
+    form.roleTitle.trim().length > 1 &&
+    form.jobDescription.trim().length >= 80 &&
+    skillCount <= 50 &&
+    !generating;
 
   return (
     <div className="space-y-6">
@@ -226,6 +230,11 @@ export function InterviewBuilder({ existing }: { existing?: SaveTemplateInput & 
               onChange={(e) => setForm({ ...form, requiredSkills: e.target.value })}
               placeholder="Go, Postgres, distributed systems, incident response"
             />
+            <p
+              className={`mt-1 text-xs ${skillCount > 50 ? "text-rose-600" : "text-slate-500"}`}
+            >
+              {skillCount} of 50 skills
+            </p>
           </div>
 
           <div>

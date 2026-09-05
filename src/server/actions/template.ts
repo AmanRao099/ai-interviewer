@@ -18,7 +18,10 @@ const draftInput = z.object({
   jobDescription: z.string().min(80, "Paste a fuller job description — at least a paragraph").max(20_000),
   seniority: seniorityEnum.default("MID"),
   durationMinutes: z.coerce.number().int().min(5).max(60).default(20),
-  requiredSkills: z.array(z.string().min(1)).max(20).default([]),
+  requiredSkills: z
+    .array(z.string().min(1))
+    .max(50, "Use at most 50 required skills")
+    .default([]),
   focusAreas: z.array(z.string().min(1)).max(10).default([]),
   questionCount: z.coerce.number().int().min(3).max(12).optional(),
 });
