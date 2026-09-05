@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import "server-only";
 import { Resend } from "resend";
 import { prisma } from "@/lib/prisma";
@@ -26,9 +27,10 @@ interface SendArgs {
   html: string;
   template: string;
   sessionId?: string;
+  idempotencyKey?: string;
 }
 
-async function send({ to, subject, html, template, sessionId }: SendArgs) {
+async function send({ to, subject, html, template, sessionId, idempotencyKey }: SendArgs) {
   const api = resend();
 
   if (!api) {
@@ -44,7 +46,7 @@ async function send({ to, subject, html, template, sessionId }: SendArgs) {
       to,
       subject,
       html,
-    });
+    }, { idempotencyKey });
 
     await prisma.emailLog.create({
       data: {
@@ -77,7 +79,7 @@ function layout(opts: { brandColor: string; orgName: string; body: string }) {
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="padding:32px 16px;">
     <tr><td align="center">
       <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border-radius:12px;border:1px solid #e5e7eb;overflow:hidden;">
-        <tr><td style="height:4px;background:${opts.brandColor};"></td></tr>
+        <tr><td style="height:4px;background:${safeColor(opts.brandColor)};"></td></tr>
         <tr><td style="padding:32px;color:#111827;font-size:15px;line-height:1.6;">
           ${opts.body}
         </td></tr>
@@ -91,7 +93,7 @@ function layout(opts: { brandColor: string; orgName: string; body: string }) {
 }
 
 function button(href: string, label: string, color: string) {
-  return `<a href="${href}" style="display:inline-block;background:${color};color:#ffffff;text-decoration:none;padding:12px 24px;border-radius:8px;font-weight:600;font-size:15px;">${label}</a>`;
+  return `<a href="${escapeHtml(safeUrl(href))}" style="display:inline-block;background:${safeColor(color)};color:#ffffff;text-decoration:none;padding:12px 24px;border-radius:8px;font-weight:600;font-size:15px;">${label}</a>`;
 }
 
 export async function sendInterviewInvite(args: {
@@ -115,7 +117,7 @@ export async function sendInterviewInvite(args: {
     <p style="margin:0 0 24px;"><strong>Before you start:</strong> use a quiet room, a stable connection, and a browser with camera and microphone access (Chrome, Edge, or Safari).</p>
     <p style="margin:0 0 24px;">${button(args.inviteUrl, "Start interview", color)}</p>
     <p style="margin:0 0 8px;color:#6b7280;font-size:13px;">This link is unique to you and expires on ${expires}.</p>
-    <p style="margin:0;color:#6b7280;font-size:13px;">If the button doesn't work, paste this into your browser:<br><span style="word-break:break-all;">${args.inviteUrl}</span></p>
+    <p style="margin:0;color:#6b7280;font-size:13px;">If the button doesn't work, paste this into your browser:<br><span style="word-break:break-all;">${escapeHtml(args.inviteUrl)}</span></p>
   `;
 
   return send({
@@ -123,6 +125,7 @@ export async function sendInterviewInvite(args: {
     subject: `Interview invitation: ${args.roleTitle} at ${args.orgName}`,
     html: layout({ brandColor: color, orgName: args.orgName, body }),
     template: "interview_invite",
+    idempotencyKey: createHash("sha256").update(`${args.sessionId}:${args.expiresAt.toISOString()}`).digest("hex"),
     sessionId: args.sessionId,
   });
 }
@@ -153,6 +156,7 @@ export async function sendReportReadyNotice(args: {
     subject: `Report ready: ${args.candidateName} — ${args.roleTitle}`,
     html: layout({ brandColor: color, orgName: args.orgName, body }),
     template: "report_ready",
+    idempotencyKey: `report-${args.sessionId}`,
     sessionId: args.sessionId,
   });
 }
@@ -163,4 +167,10 @@ function escapeHtml(input: string): string {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+function safeColor(value: string): string { return /^#[0-9a-f]{6}$/i.test(value) ? value : "#4f46e5"; }
+function safeUrl(value: string): string {
+  const url = new URL(value);
+  if (!["https:", "http:"].includes(url.protocol)) throw new Error("Invalid email link");
+  return url.toString();
 }

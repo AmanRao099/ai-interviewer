@@ -8,6 +8,7 @@ import { z } from "zod";
 
 const score = z
   .number()
+  .finite()
   .min(1)
   .max(10)
   .describe("Score from 1 (poor) to 10 (exceptional), one decimal allowed");
@@ -107,7 +108,7 @@ export const questionEvaluationSchema = z.object({
   answered: z
     .boolean()
     .describe("false if the question was never asked or the candidate did not respond"),
-});
+}).strict();
 
 export const competencyScoreSchema = z.object({
   key: z.string(),
@@ -115,7 +116,7 @@ export const competencyScoreSchema = z.object({
   score,
   weight: z.number(),
   rationale: z.string().describe("One sentence"),
-});
+}).strict();
 
 export const evaluationSchema = z.object({
   overallScore: score.describe("Weighted roll-up of the competency scores"),
@@ -146,7 +147,7 @@ export const evaluationSchema = z.object({
 
   competencyScores: z.array(competencyScoreSchema).min(1),
   questionEvaluations: z.array(questionEvaluationSchema),
-});
+}).strict();
 
 export type Evaluation = z.infer<typeof evaluationSchema>;
 export type QuestionEvaluationOutput = z.infer<typeof questionEvaluationSchema>;

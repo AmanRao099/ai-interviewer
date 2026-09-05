@@ -9,10 +9,10 @@ import {
 } from "@livekit/agents";
 import { z } from "zod";
 
-import { flushTurns } from "./api.js";
+import { fetchAgentConfig, finalizeTranscript, flushTurns } from "./api.js";
 import { createRealtimeModel, voiceProvider } from "./model.js";
 import { buildInstructions } from "./prompt.js";
-import { jobSchema, type InterviewJob, type PendingTurn } from "./types.js";
+import { type InterviewJob, type PendingTurn } from "./types.js";
 import { ShutdownGate } from "./shutdown-gate.js";
 import { FlushQueue } from "./flush-queue.js";
 import { QuestionTimeline } from "./question-timeline.js";
@@ -22,9 +22,8 @@ import { InputTurnClock } from "./input-turn-clock.js";
  * LiveKit realtime interview agent (@livekit/agents v1).
  *
  * One worker process serves many concurrent rooms; LiveKit dispatches a job per
- * room. All interview configuration arrives in the room metadata written by
- * `POST /api/interview/[token]/join`, so this process needs no database access
- * and no secrets beyond the LiveKit + OpenAI keys and the internal API token.
+ * room. Room metadata contains public identifiers only. Private configuration
+ * is retrieved through the authenticated internal API; no direct DB access.
  *
  * Pipeline: Speech-to-speech. Barge-in, VAD and turn detection happen inside the model.
  */
@@ -37,15 +36,13 @@ export default defineAgent({
     await ctx.connect();
     console.log(`[agent] connected to room ${ctx.room.name}`);
 
-    const job = parseJob(ctx.room.metadata);
-    if (!job) {
-      console.error("[agent] room metadata missing or invalid — refusing job");
-      ctx.shutdown("invalid_job_metadata");
-      return;
-    }
-
-    const participant = await ctx.waitForParticipant();
-    console.log(`[agent] candidate joined: ${participant.identity}`);
+    const metadata = z.object({ sessionId: z.string(), configVersion: z.literal(1) }).strict()
+      .safeParse(JSON.parse(ctx.room.metadata || "{}"));
+    if (!metadata.success) { ctx.shutdown("invalid_room_metadata"); return; }
+    const participant = await ctx.waitForParticipant(`candidate-${metadata.data.sessionId}`);
+    const roomSid = await ctx.room.getSid();
+    if (!roomSid) { ctx.shutdown("missing_room_sid"); return; }
+    const job = await fetchAgentConfig(metadata.data.sessionId, ctx.room.name!, roomSid, ctx.job.id);
 
     const state = new InterviewState(job);
 
@@ -167,7 +164,7 @@ export default defineAgent({
       console.warn("[agent] hard time limit reached — ending interview");
       state.addTurn("SYSTEM", "Interview ended automatically at the time limit.");
       void shutdown(ctx, state, "time_limit");
-    }, job.maxDurationMinutes * 60_000);
+    }, Math.max(1, job.sessionStartedAt + job.maxDurationMinutes * 60_000 - Date.now()));
 
     // --- Candidate leaves --------------------------------------------------
     let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -190,8 +187,9 @@ export default defineAgent({
       clearInterval(flushTimer);
       clearTimeout(limitTimer);
       if (disconnectTimer) clearTimeout(disconnectTimer);
-      await state.flush(true);
       await session.close().catch(() => {});
+      await state.flush(true);
+      if (state.isFlushed) await finalizeTranscript(job.sessionId, job.roomSid, job.jobId);
       // Provider-reported usage only: no transcript, audio, or credentials.
       console.log("[agent] session usage", JSON.stringify(session.usage));
     });
@@ -203,7 +201,7 @@ export default defineAgent({
 // ---------------------------------------------------------------------------
 
 class InterviewState {
-  private readonly startedAt = Date.now();
+  private readonly startedAt: number;
   private readonly pending = new FlushQueue<PendingTurn>();
   private nextIndex: number;
   private readonly questionTimeline = new QuestionTimeline();
@@ -212,12 +210,15 @@ class InterviewState {
   private readonly shutdownGate = new ShutdownGate();
 
   constructor(private readonly job: InterviewJob) {
+    this.startedAt = job.sessionStartedAt;
     this.nextIndex = job.nextTranscriptIndex;
   }
 
   get sessionId() {
     return this.job.sessionId;
   }
+
+  get isFlushed() { return this.pending.length === 0; }
 
   get endReason() {
     return this.ending;
@@ -267,7 +268,7 @@ class InterviewState {
    */
   async flush(force = false): Promise<void> {
     await this.pending.flush(
-      (batch) => flushTurns(this.sessionId, batch, this.questionsAsked),
+      (batch) => flushTurns(this.sessionId, batch, this.questionsAsked, this.job.roomSid, this.job.jobId),
       force,
     );
   }
@@ -276,21 +277,6 @@ class InterviewState {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-function parseJob(metadata: string | undefined): InterviewJob | null {
-  if (!metadata) return null;
-  try {
-    const parsed = jobSchema.safeParse(JSON.parse(metadata));
-    if (!parsed.success) {
-      console.error("[agent] invalid job metadata", parsed.error.issues);
-      return null;
-    }
-    return parsed.data;
-  } catch (error) {
-    console.error("[agent] could not parse room metadata", error);
-    return null;
-  }
-}
 
 async function shutdown(ctx: JobContext, state: InterviewState, reason: string) {
   if (!state.beginShutdown()) return;

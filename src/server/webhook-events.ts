@@ -1,5 +1,5 @@
 import "server-only";
-import { Prisma } from "@prisma/client";
+import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { createProcessingLease, hasFreshProcessingLease } from "@/lib/webhook-lease";
 
@@ -11,7 +11,7 @@ type ClaimInput = {
 };
 
 export type WebhookClaim =
-  | { status: "claimed" }
+  | { status: "claimed"; lease: string }
   | { status: "duplicate" }
   | { status: "busy" };
 
@@ -26,14 +26,8 @@ export type WebhookClaim =
 export async function claimWebhookEvent(input: ClaimInput): Promise<WebhookClaim> {
   const lease = createProcessingLease();
 
-  try {
-    await prisma.webhookEvent.create({
-      data: { ...input, error: lease },
-    });
-    return { status: "claimed" };
-  } catch (error) {
-    if (!isUniqueConstraintError(error)) throw error;
-  }
+  const inserted = await prisma.webhookEvent.createMany({ data: [{ ...input, error: lease }], skipDuplicates: true });
+  if (inserted.count) return { status: "claimed", lease };
 
   const existing = await prisma.webhookEvent.findUnique({
     where: { source_eventId: { source: input.source, eventId: input.eventId } },
@@ -51,12 +45,12 @@ export async function claimWebhookEvent(input: ClaimInput): Promise<WebhookClaim
     data: { error: lease },
   });
 
-  return claimed.count === 1 ? { status: "claimed" } : { status: "busy" };
+  return claimed.count === 1 ? { status: "claimed", lease } : { status: "busy" };
 }
 
-export async function completeWebhookEvent(source: string, eventId: string): Promise<void> {
-  await prisma.webhookEvent.update({
-    where: { source_eventId: { source, eventId } },
+export async function completeWebhookEvent(source: string, eventId: string, lease: string): Promise<void> {
+  await prisma.webhookEvent.updateMany({
+    where: { source, eventId, error: lease, processedAt: null },
     data: { processedAt: new Date(), error: null },
   });
 }
@@ -65,15 +59,12 @@ export async function failWebhookEvent(
   source: string,
   eventId: string,
   error: unknown,
+  lease: string,
 ): Promise<void> {
   await prisma.webhookEvent.updateMany({
-    where: { source, eventId, processedAt: null },
+    where: { source, eventId, error: lease, processedAt: null },
     data: { error: errorMessage(error) },
   });
-}
-
-function isUniqueConstraintError(error: unknown): boolean {
-  return error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
 }
 
 function errorMessage(error: unknown): string {

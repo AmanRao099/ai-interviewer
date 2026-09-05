@@ -12,14 +12,35 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: ai_interviewer_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ci -d ai_interviewer_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      DATABASE_URL: postgresql://ci:ci@localhost:5432/ci
-      DIRECT_URL: postgresql://ci:ci@localhost:5432/ci
+      DATABASE_URL: postgresql://ci:ci@localhost:5432/ai_interviewer_test
+      DIRECT_URL: postgresql://ci:ci@localhost:5432/ai_interviewer_test
+      TEST_DATABASE_URL: postgresql://ci:ci@localhost:5432/ai_interviewer_test
       CLERK_SECRET_KEY: sk_test_ci_placeholder
       TOKEN_SIGNING_SECRET: ci-token-signing-secret-32-bytes-minimum
       INTERNAL_API_SECRET: ci-internal-api-secret
-      NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: pk_test_ci_placeholder
-      NEXT_PUBLIC_APP_URL: http://localhost:3000
+      NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: pk_test_Y2xlcmsuZXhhbXBsZS50ZXN0JA==
+      NEXT_PUBLIC_APP_URL: https://app.example.test
+      APP_INTERNAL_URL: https://app.example.test
+      NEXT_PUBLIC_LIVEKIT_URL: wss://rooms.example.test
+      LIVEKIT_URL: wss://rooms.example.test
+      LIVEKIT_API_KEY: ci-livekit-key
+      LIVEKIT_API_SECRET: ci-livekit-secret-32-bytes-minimum
+      CLERK_WEBHOOK_SECRET: whsec_Y2ktdGVzdC1zZWNyZXQ=
+      CRON_SECRET: ci-cron-secret-minimum-length
+      GOOGLE_GENERATIVE_AI_API_KEY: ci-google-placeholder
+      GOOGLE_API_KEY: ci-google-placeholder
 
     steps:
       - uses: actions/checkout@v4
@@ -32,9 +53,13 @@ jobs:
             agent/package-lock.json
       - run: npm ci
       - run: npm ci --prefix agent
-      - run: npm audit --omit=dev
-      - run: npm audit --omit=dev --prefix agent
+      - run: npx prisma validate
+      - run: npx prisma generate
+      - run: npm audit
+      - run: npm audit --prefix agent
       - run: npm run lint
       - run: npm run typecheck
       - run: npm run typecheck --prefix agent
+      - run: npm test
+      - run: npm test --prefix agent
       - run: npm run build

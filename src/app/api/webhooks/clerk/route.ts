@@ -1,6 +1,7 @@
+import { publicRoute, readText } from "@/server/http";
 import { NextResponse } from "next/server";
 import { Webhook } from "svix";
-import { MemberRole } from "@prisma/client";
+import { mapClerkRole } from "@/lib/access-policy";
 import { prisma } from "@/lib/prisma";
 import { serverEnv } from "@/lib/env";
 import { slugify } from "@/lib/utils";
@@ -18,13 +19,13 @@ export const dynamic = "force-dynamic";
  * lazily on first request, so this webhook is the durable path for updates
  * and deletions rather than the only path for creation.
  */
-export async function POST(req: Request) {
+async function handlePost(req: Request) {
   const secret = serverEnv().CLERK_WEBHOOK_SECRET;
   if (!secret) {
     return NextResponse.json({ ok: false, error: "Webhook not configured" }, { status: 501 });
   }
 
-  const raw = await req.text();
+  const raw = await readText(req, 1_000_000);
   const headers = {
     "svix-id": req.headers.get("svix-id") ?? "",
     "svix-timestamp": req.headers.get("svix-timestamp") ?? "",
@@ -138,10 +139,10 @@ export async function POST(req: Request) {
       break;
   }
 
-    await completeWebhookEvent("clerk", eventId);
+    await completeWebhookEvent("clerk", eventId, claim.lease);
     return NextResponse.json({ ok: true });
   } catch (error) {
-    await failWebhookEvent("clerk", eventId, error).catch(console.error);
+    await failWebhookEvent("clerk", eventId, error, claim.lease).catch(console.error);
     return NextResponse.json({ ok: false, error: "Webhook processing failed" }, { status: 500 });
   }
 }
@@ -177,14 +178,7 @@ async function syncMembership(data: Record<string, unknown>) {
     update: {},
   });
 
-  const role =
-    str(data.role) === "org:admin"
-      ? MemberRole.ADMIN
-      : str(data.role) === "org:owner"
-        ? MemberRole.OWNER
-        : str(data.role) === "org:viewer"
-          ? MemberRole.VIEWER
-          : MemberRole.RECRUITER;
+  const role = mapClerkRole(str(data.role));
 
   await prisma.membership.upsert({
     where: { userId_organizationId: { userId: user.id, organizationId: organization.id } },
@@ -215,3 +209,4 @@ function primaryEmail(data: Record<string, unknown>): string | null {
   if (typeof match !== "object" || match === null) return null;
   return str((match as { email_address?: unknown }).email_address);
 }
+export const POST = publicRoute(handlePost);

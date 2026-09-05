@@ -146,7 +146,7 @@ model Membership {
   id             String       @id @default(cuid())
   userId         String
   organizationId String
-  role           MemberRole   @default(RECRUITER)
+  role           MemberRole   @default(VIEWER)
 
   user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
@@ -292,6 +292,10 @@ model InterviewSession {
   livekitRoomName String? @unique
   livekitRoomSid  String?
   agentIdentity   String?
+  agentJobId      String?
+  completionRequestedAt DateTime?
+  transcriptFinalizedAt DateTime?
+  retentionUntil DateTime?
 
   // Timeline
   invitedAt   DateTime  @default(now())
@@ -345,6 +349,7 @@ model InterviewSession {
   @@index([templateId])
   @@index([candidateId])
   @@index([status, expiresAt])
+  @@index([retentionUntil])
 }
 
 model TranscriptTurn {
@@ -404,6 +409,7 @@ model EvaluationReport {
   id        String           @id @default(cuid())
   sessionId String           @unique
   status    EvaluationStatus @default(QUEUED)
+  leaseToken String?
 
   // 1..10, one decimal. overallScore is the weighted competency roll-up.
   overallScore       Float?
@@ -535,6 +541,7 @@ model BackgroundJob {
   attempts  Int      @default(0)
   runAfter  DateTime @default(now())
   lockedAt  DateTime?
+  leaseToken String?
   lastError String?
 
   session InterviewSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
@@ -544,4 +551,11 @@ model BackgroundJob {
 
   @@unique([sessionId, kind])
   @@index([status, runAfter])
+}
+
+model RateLimitBucket {
+  key String @id
+  count Int @default(1)
+  expiresAt DateTime
+  @@index([expiresAt])
 }

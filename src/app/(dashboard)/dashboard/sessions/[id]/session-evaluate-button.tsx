@@ -23,7 +23,7 @@ export function SessionEvaluateButton({
     startTransition(async () => {
       const result = await triggerEvaluation(sessionId);
       if (result.ok) {
-        toast.success("Evaluation completed successfully!");
+        toast.success("Evaluation queued. The report will update when ready.");
         router.refresh();
       } else {
         toast.error(result.error ?? "Failed to evaluate interview");

@@ -1,13 +1,15 @@
+import { publicRoute } from "@/server/http";
+import { rateLimitRequest } from "@/server/rate-limit";
 import { NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { recordingForOrganization } from "@/server/recording-access";
 import { recordingSignedUrl } from "@/lib/livekit";
 import { AuthError, getOrgContext } from "@/server/auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET(
-  _req: Request,
+async function handleGET(
+  req: Request,
   { params }: { params: Promise<{ sessionId: string }> },
 ) {
   let ctx;
@@ -21,16 +23,15 @@ export async function GET(
   }
 
   const { sessionId } = await params;
-  const session = await prisma.interviewSession.findFirst({
-    where: { id: sessionId, organizationId: ctx.organization.id },
-    select: { recordingObjectKey: true },
-  });
-  if (!session?.recordingObjectKey) {
+  await rateLimitRequest(req, "recording", sessionId, 30);
+  const objectKey = await recordingForOrganization(sessionId, ctx.organization.id);
+  if (!objectKey) {
     return NextResponse.json({ ok: false, error: "Recording not found" }, { status: 404 });
   }
 
-  const url = await recordingSignedUrl(session.recordingObjectKey);
+  const url = await recordingSignedUrl(objectKey);
   return NextResponse.redirect(url, {
     headers: { "Cache-Control": "private, no-store" },
   });
 }
+export const GET = publicRoute(handleGET);

@@ -46,7 +46,7 @@ export function verifyInviteToken(token: string): boolean {
   if (parts.length !== 2) return false;
 
   const [raw, sig] = parts;
-  if (!raw || !sig || sig.length !== SIG_LENGTH) return false;
+  if (!raw || !/^[A-Za-z0-9_-]{32}$/.test(raw) || !sig || sig.length !== SIG_LENGTH) return false;
 
   const expected = Buffer.from(sign(raw));
   const actual = Buffer.from(sig);

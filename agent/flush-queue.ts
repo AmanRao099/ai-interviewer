@@ -34,7 +34,9 @@ export class FlushQueue<T> {
     do {
       const batch = this.pending.splice(0, this.pending.length);
       if (batch.length === 0) return;
-      if (!(await send(batch))) {
+      let sent = false;
+      try { sent = await send(batch); } catch { /* Retain the batch for retry. */ }
+      if (!sent) {
         this.pending.unshift(...batch);
         return;
       }

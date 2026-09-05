@@ -1,4 +1,6 @@
 import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
+import { rateLimitRequest } from "@/server/rate-limit";
+import { HttpError } from "@/server/http";
 import { NextResponse } from "next/server";
 
 /**
@@ -19,6 +21,10 @@ const isPublicRoute = createRouteMatcher([
 
 export default clerkMiddleware(
   async (auth, req) => {
+    if (req.nextUrl.pathname.startsWith("/interview/")) {
+      try { await rateLimitRequest(req, "candidate-page", undefined, 120); }
+      catch (error) { return new NextResponse(error instanceof HttpError ? error.message : "Temporarily unavailable", { status: error instanceof HttpError ? error.status : 503, headers: { "Retry-After": "60" } }); }
+    }
     if (isPublicRoute(req)) return NextResponse.next();
 
     // `auth.protect()` answers a signed-out page request with a 404 to hide the

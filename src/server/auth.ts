@@ -3,6 +3,7 @@ import { auth, clerkClient, currentUser } from "@clerk/nextjs/server";
 import { MemberRole, type Organization, type User } from "@prisma/client";
 import { redirect } from "next/navigation";
 import { prisma } from "@/lib/prisma";
+import { hasRole, mapClerkRole } from "@/lib/access-policy";
 import { slugify } from "@/lib/utils";
 
 /**
@@ -27,12 +28,6 @@ export interface OrgContext {
   role: MemberRole;
 }
 
-const ROLE_RANK: Record<MemberRole, number> = {
-  VIEWER: 0,
-  RECRUITER: 1,
-  ADMIN: 2,
-  OWNER: 3,
-};
 
 /**
  * Mirrors the current Clerk user into Postgres. Called on every authenticated
@@ -85,8 +80,10 @@ export async function getOrgContext(): Promise<OrgContext> {
     // uniquified with a numeric suffix ("acme-1785946089287582400"). Showing
     // that in the dashboard header looks broken, so fetch the real name.
     const name = (await fetchOrgName(orgId)) ?? orgSlug ?? `org-${orgId.slice(-6)}`;
-    organization = await prisma.organization.create({
-      data: {
+    organization = await prisma.organization.upsert({
+      where: { clerkOrgId: orgId },
+      update: {},
+      create: {
         clerkOrgId: orgId,
         name,
         slug: orgSlug ?? `${slugify(name)}-${orgId.slice(-6).toLowerCase()}`,
@@ -96,13 +93,13 @@ export async function getOrgContext(): Promise<OrgContext> {
 
   const role = mapClerkRole(orgRole);
 
-  const membership = await prisma.membership.upsert({
+  await prisma.membership.upsert({
     where: { userId_organizationId: { userId: user.id, organizationId: organization.id } },
     create: { userId: user.id, organizationId: organization.id, role },
     update: { role },
   });
 
-  return { user, organization, role: membership.role };
+  return { user, organization, role };
 }
 
 /** Server-component variant: sends the visitor somewhere useful instead of throwing. */
@@ -117,7 +114,7 @@ export async function requireOrg(): Promise<OrgContext> {
 }
 
 export function assertRole(ctx: OrgContext, minimum: MemberRole): void {
-  if (ROLE_RANK[ctx.role] < ROLE_RANK[minimum]) {
+  if (!hasRole(ctx.role, minimum)) {
     throw new AuthError(
       `Requires ${minimum} or higher; you are ${ctx.role}`,
       "FORBIDDEN",
@@ -136,18 +133,5 @@ async function fetchOrgName(clerkOrgId: string): Promise<string | null> {
     return org.name || null;
   } catch {
     return null;
-  }
-}
-
-function mapClerkRole(orgRole: string | null | undefined): MemberRole {
-  switch (orgRole) {
-    case "org:admin":
-      return MemberRole.ADMIN;
-    case "org:owner":
-      return MemberRole.OWNER;
-    case "org:viewer":
-      return MemberRole.VIEWER;
-    default:
-      return MemberRole.RECRUITER;
   }
 }

@@ -8,7 +8,7 @@ export type IntegrityCompetencyScore = {
 
 type RawCompetency = { key?: unknown; label?: unknown; weight?: unknown };
 type QuestionResult = { order: number; answered: boolean; evidenceQuotes: string[] };
-type TranscriptTurn = { speaker: string; text: string };
+type TranscriptTurn = { speaker: string; text: string; questionSpecId?: string | null };
 
 /** Replace every model-controlled identity/weight field with the immutable rubric. */
 export function normalizeCompetencyScores(
@@ -17,13 +17,14 @@ export function normalizeCompetencyScores(
 ): IntegrityCompetencyScore[] {
   if (!Array.isArray(rawCompetencies)) throw new Error("Session competency model is invalid");
   const expected = rawCompetencies.flatMap((item) => {
-    if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("Invalid competency definition");
     const value = item as RawCompetency;
-    if (typeof value.key !== "string" || typeof value.label !== "string") return [];
+    if (typeof value.key !== "string" || !value.key || typeof value.label !== "string" || !value.label) throw new Error("Invalid competency identity");
     const weight = typeof value.weight === "number" ? value.weight : 1;
     if (!Number.isFinite(weight) || weight <= 0) throw new Error("Competency weights must be positive");
     return [{ key: value.key, label: value.label, weight }];
   });
+  if (new Set(expected.map((item) => item.key)).size !== expected.length) throw new Error("Duplicate competency definitions");
   if (expected.length === 0) throw new Error("Session has no valid competencies");
 
   const supplied = new Map(suppliedScores.map((score) => [score.key, score]));
@@ -32,6 +33,7 @@ export function normalizeCompetencyScores(
   return expected.map((definition) => {
     const score = supplied.get(definition.key);
     if (!score) throw new Error(`Model omitted competency ${definition.key}`);
+    if (!Number.isFinite(score.score) || score.score < 1 || score.score > 10) throw new Error("Invalid competency score");
     return { ...score, label: definition.label, weight: definition.weight };
   });
 }
@@ -45,90 +47,14 @@ export function weightedOverall(scores: IntegrityCompetencyScore[]): number {
   return Math.round(Math.min(10, Math.max(1, weighted / totalWeight)) * 10) / 10;
 }
 
-function cleanText(s: string): string {
-  return s
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s]/gu, "")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
 export function isCandidateQuote(quote: string, candidateTurns: string[]): boolean {
-  if (!quote || !quote.trim()) return false;
-  if (candidateTurns.length === 0) return false;
-
-  // 1. Direct exact or substring match in any candidate turn
-  if (candidateTurns.some((text) => text.includes(quote))) return true;
-
-  // 2. Normalized (ignoring case, punctuation, extra whitespace) match in any candidate turn
-  const cleanedQuote = cleanText(quote);
-  if (!cleanedQuote) return false;
-  if (candidateTurns.some((text) => cleanText(text).includes(cleanedQuote))) return true;
-
-  // 3. Normalized match across all candidate speech combined
-  const fullCandidate = cleanText(candidateTurns.join(" "));
-  if (fullCandidate.includes(cleanedQuote)) return true;
-
-  // 4. Token overlap check: if >= 75% of significant words (>2 chars) in quote exist in candidate speech
-  const words = cleanedQuote.split(" ").filter((w) => w.length > 2);
-  if (words.length >= 3) {
-    const matched = words.filter((w) => fullCandidate.includes(w));
-    if (matched.length / words.length >= 0.75) return true;
-  }
-
-  return false;
-}
-
-export function sanitizeQuestionEvidence<T extends QuestionResult>(
-  results: T[],
-  questions: Array<{ order: number }>,
-  turns: TranscriptTurn[],
-): T[] {
-  const candidateTurns = turns.filter((turn) => turn.speaker === "CANDIDATE").map((turn) => turn.text);
-
-  const existingByOrder = new Map(results.map((r) => [r.order, r]));
-  const completeResults = questions.map((q) => {
-    const existing = existingByOrder.get(q.order);
-    if (existing) return existing;
-    return {
-      order: q.order,
-      answered: false,
-      evidenceQuotes: [],
-      candidateAnswer: "Not covered in this interview.",
-      score: 5.0,
-      rationale: "This planned question was not covered.",
-      questionText: "",
-    } as unknown as T;
-  });
-
-  return completeResults.map((question) => {
-    if (!question.answered) {
-      return { ...question, evidenceQuotes: [] };
-    }
-
-    const validQuotes = (question.evidenceQuotes || []).filter((quote) =>
-      isCandidateQuote(quote, candidateTurns),
-    );
-
-    if (validQuotes.length === 0 && candidateTurns.length > 0) {
-      const snippet = candidateTurns.find((t) => t.trim().length > 10) ?? candidateTurns[0];
-      return {
-        ...question,
-        evidenceQuotes: snippet ? [snippet.slice(0, 150)] : [],
-      };
-    }
-
-    return {
-      ...question,
-      evidenceQuotes: validQuotes,
-    };
-  });
+  return quote.trim().length > 0 && candidateTurns.some((text) => text.includes(quote));
 }
 
 /** Require a complete question set and quotes copied from candidate turns only. */
 export function validateQuestionEvidence(
   results: QuestionResult[],
-  questions: Array<{ order: number }>,
+  questions: Array<{ order: number; id?: string }>,
   turns: TranscriptTurn[],
 ): void {
   const expectedOrders = new Set(questions.map((question) => question.order));
@@ -141,8 +67,13 @@ export function validateQuestionEvidence(
     throw new Error("Model returned an incomplete or duplicate question set");
   }
 
-  const candidateTurns = turns.filter((turn) => turn.speaker === "CANDIDATE").map((turn) => turn.text);
+  const candidates = turns.filter((turn) => turn.speaker === "CANDIDATE");
   for (const question of results) {
+    const spec = questions.find((q) => q.order === question.order);
+    // Once any attribution exists, unassigned/wrong-question speech cannot justify this question.
+    const attributed = candidates.some((t) => t.questionSpecId);
+    const candidateTurns = candidates.filter((t) => !attributed || (spec?.id && t.questionSpecId === spec.id)).map((t) => t.text);
+    if (!question.answered && question.evidenceQuotes.length) throw new Error("Unanswered question contains evidence");
     if (question.answered && question.evidenceQuotes.length === 0) {
       throw new Error(`Question ${question.order} has no candidate evidence quote`);
     }

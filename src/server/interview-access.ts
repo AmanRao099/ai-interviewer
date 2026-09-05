@@ -53,6 +53,8 @@ export async function resolveInterviewToken(
 
   if (
     session.status === InterviewStatus.COMPLETED ||
+    session.status === InterviewStatus.FAILED ||
+    session.status === InterviewStatus.ABANDONED ||
     (session.status === InterviewStatus.PROCESSING && !options.allowProcessing)
   ) {
     return { ok: false, reason: "already_completed" };
@@ -65,8 +67,8 @@ export async function resolveInterviewToken(
   if (session.expiresAt < new Date()) {
     // Lazily record the expiry so the recruiter's board reflects reality.
     if (session.status === InterviewStatus.PENDING) {
-      await prisma.interviewSession.update({
-        where: { id: session.id },
+      await prisma.interviewSession.updateMany({
+        where: { id: session.id, status: InterviewStatus.PENDING, expiresAt: { lt: new Date() } },
         data: { status: InterviewStatus.EXPIRED },
       });
     }

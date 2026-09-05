@@ -18,7 +18,7 @@ export default function DashboardError({
     <div className="flex min-h-[50vh] flex-col items-center justify-center gap-4 text-center">
       <h2 className="text-xl font-semibold">Something went wrong</h2>
       <p className="max-w-md text-sm text-slate-500 dark:text-slate-400">
-        {error.message || "Could not load dashboard data."}
+        {"Could not load dashboard data. Please try again."}
       </p>
       <Button onClick={() => reset()}>Try again</Button>
     </div>

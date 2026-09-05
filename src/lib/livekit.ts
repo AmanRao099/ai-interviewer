@@ -13,6 +13,7 @@ import {
 import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { requireLiveKit, serverEnv } from "@/lib/env";
+import { publicRoomMetadata } from "@/lib/access-policy";
 
 /**
  * LiveKit control plane. The SFU is reached over `wss://` by clients, but the
@@ -43,11 +44,14 @@ export function roomNameForSession(sessionId: string): string {
 
 /**
  * Everything the agent worker needs to conduct this specific interview.
- * Serialized into room metadata at creation time so the agent can start
- * without calling back into the Next.js app.
+ * Returned only by the authenticated internal agent configuration endpoint.
+ * Never serialize this structure into LiveKit metadata or a browser response.
  */
 export interface RoomJobContext {
   sessionId: string;
+  roomSid: string;
+  jobId: string;
+  sessionStartedAt: number;
   templateId: string;
   nextTranscriptIndex: number;
   candidateName: string;
@@ -79,24 +83,27 @@ export interface RoomJobContext {
 }
 
 /**
- * Creates (idempotently) the room and stamps it with the job context.
+ * Creates (idempotently) the room with public identifiers only.
  * `emptyTimeout` gives the candidate a grace period before the room dies;
  * `maxParticipants` is 3 to allow candidate + agent + one silent observer.
  */
 export async function ensureInterviewRoom(
   roomName: string,
-  job: RoomJobContext,
+  sessionId: string,
 ): Promise<{ sid: string }> {
   const svc = roomService();
   const [existing] = await svc.listRooms([roomName]);
-  if (existing) return { sid: existing.sid };
+  if (existing) {
+    await svc.updateRoomMetadata(roomName, publicRoomMetadata(sessionId));
+    return { sid: existing.sid };
+  }
 
   const room = await svc.createRoom({
     name: roomName,
     emptyTimeout: 300,
     departureTimeout: 60,
     maxParticipants: 3,
-    metadata: JSON.stringify(job),
+    metadata: publicRoomMetadata(sessionId),
     agents: [
       new RoomAgentDispatch({
         agentName: "",
@@ -226,8 +233,10 @@ export async function closeRoom(roomName: string): Promise<boolean> {
   try {
     await roomService().deleteRoom(roomName);
     return true;
-  } catch {
-    // Already gone.
-    return false;
+  } catch (error) {
+    // Verify absence instead of treating provider/network errors as successful deletion.
+    console.warn("[room] deletion failed", error);
+    const rooms = await roomService().listRooms([roomName]);
+    return rooms.length === 0;
   }
 }

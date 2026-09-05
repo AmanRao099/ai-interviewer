@@ -1,7 +1,7 @@
 import { InterviewStatus, Prisma } from "@prisma/client";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { hashIp } from "@/lib/tokens";
+import { hashIp, inviteTokenLookupKeys } from "@/lib/tokens";
 import { joinRequestSchema } from "@/lib/ai/schemas";
 import {
   ACCESS_MESSAGES,
@@ -13,8 +13,9 @@ import {
   ensureInterviewRoom,
   roomNameForSession,
   startRecording,
-  type RoomJobContext,
 } from "@/lib/livekit";
+import { HttpError, publicRoute, readJson } from "@/server/http";
+import { rateLimitRequest } from "@/server/rate-limit";
 import { clientEnv, isLiveKitConfigured } from "@/lib/env";
 import { readTemplateSnapshot, snapshotTemplate } from "@/server/template-snapshot";
 
@@ -24,15 +25,16 @@ export const dynamic = "force-dynamic";
 /**
  * Candidate joins the room.
  *
- * Order matters: create the room WITH its job context before minting the token,
- * so the agent worker never sees a room without instructions. Recording starts
+ * The room receives identifiers only. The trusted worker retrieves its private
+ * configuration after the join transaction commits. Recording starts
  * last because a recording failure must not block the interview.
  */
-export async function POST(
+async function handlePost(
   req: Request,
   { params }: { params: Promise<{ token: string }> },
 ) {
   const { token } = await params;
+  await rateLimitRequest(req, "join", token, 12);
   const result = await resolveInterviewToken(token);
 
   if (!result.ok) {
@@ -42,7 +44,7 @@ export async function POST(
     );
   }
 
-  const body = await req.json().catch(() => null);
+  const body = await readJson(req, 4096);
   const parsed = joinRequestSchema.safeParse(body);
   if (!parsed.success) {
     return NextResponse.json(
@@ -51,8 +53,14 @@ export async function POST(
     );
   }
 
-  const session = result.session;
-  const template = readTemplateSnapshot(session.templateSnapshot) ?? snapshotTemplate(session.template);
+  return prisma.$transaction(async (tx) => {
+  await tx.$queryRaw`SELECT "id" FROM "InterviewSession" WHERE "id" = ${result.session.id} FOR UPDATE`;
+  const session = await tx.interviewSession.findUniqueOrThrow({ where: { id: result.session.id } });
+  if (!inviteTokenLookupKeys(token).includes(session.token) || !["PENDING", "IN_PROGRESS"].includes(session.status) || session.completionRequestedAt || session.expiresAt <= new Date()) {
+    throw new HttpError(410, "This interview is no longer available.");
+  }
+  const isRejoin = session.status === InterviewStatus.IN_PROGRESS;
+  const template = readTemplateSnapshot(session.templateSnapshot) ?? snapshotTemplate(result.session.template);
 
   if (template.questions.length === 0) {
     return NextResponse.json(
@@ -74,55 +82,17 @@ export async function POST(
   }
 
   const roomName = session.livekitRoomName ?? roomNameForSession(session.id);
-  const lastTurn = await prisma.transcriptTurn.aggregate({
-    where: { sessionId: session.id },
-    _max: { index: true },
-  });
-  const isRejoin = session.status === InterviewStatus.IN_PROGRESS;
-  // Reserve a disjoint index range for any replacement agent. This remains
-  // collision-safe even if the previous worker's final flush arrives late.
-  const transcriptRunFloor = isRejoin ? (session.reconnectCount + 1) * 1_000_000 : 0;
-
-  const job: RoomJobContext = {
-    sessionId: session.id,
-    templateId: template.templateId,
-    nextTranscriptIndex: Math.max((lastTurn._max.index ?? -1) + 1, transcriptRunFloor),
-    candidateName: session.candidateName,
-    roleTitle: template.roleTitle,
-    jobDescription: template.jobDescription.slice(0, 6000),
-    requiredSkills: template.requiredSkills,
-    competencies: normalizeCompetencies(template.competencies),
-    systemPrompt: template.systemPrompt,
-    greeting: template.greeting,
-    closingRemark: template.closingRemark,
-    voiceId: template.voiceId,
-    language: template.language,
-    durationMinutes: template.durationMinutes,
-    maxDurationMinutes: template.maxDurationMinutes,
-    allowFollowUps: template.allowFollowUps,
-    maxFollowUpsPerQ: template.maxFollowUpsPerQ,
-    interruptible: template.interruptible,
-    questions: template.questions.map((q) => ({
-      id: q.id,
-      order: q.order,
-      kind: q.kind,
-      prompt: q.prompt,
-      followUpHints: q.followUpHints,
-      timeBudgetSec: q.timeBudgetSec,
-      required: q.required,
-    })),
-  };
-
   let roomSid: string;
   try {
-    const room = await ensureInterviewRoom(roomName, job);
+    const room = await ensureInterviewRoom(roomName, session.id);
     roomSid = room.sid;
   } catch (error) {
+    console.error("[join] room creation failed", error);
     return NextResponse.json(
       {
         ok: false,
         error: "Could not start the interview room. Please retry in a moment.",
-        detail: error instanceof Error ? error.message : undefined,
+
       },
       { status: 502 },
     );
@@ -140,7 +110,7 @@ export async function POST(
   const forwarded = req.headers.get("x-forwarded-for");
   const ip = forwarded?.split(",")[0]?.trim() ?? "unknown";
 
-  const joined = await prisma.interviewSession.updateMany({
+  const joined = await tx.interviewSession.updateMany({
     where: {
       id: session.id,
       status: { in: [InterviewStatus.PENDING, InterviewStatus.IN_PROGRESS] },
@@ -149,6 +119,7 @@ export async function POST(
       status: InterviewStatus.IN_PROGRESS,
       livekitRoomName: roomName,
       livekitRoomSid: roomSid,
+      ...(session.livekitRoomSid !== roomSid ? { agentJobId: null, transcriptFinalizedAt: null } : {}),
       startedAt: session.startedAt ?? new Date(),
       consentedAt: session.consentedAt ?? new Date(),
       consentIpHash: session.consentIpHash ?? hashIp(ip),
@@ -164,7 +135,7 @@ export async function POST(
     );
   }
 
-  await prisma.sessionEvent.create({
+  await tx.sessionEvent.create({
     data: {
       sessionId: session.id,
       type: isRejoin ? "candidate_rejoined" : "candidate_joined",
@@ -176,9 +147,11 @@ export async function POST(
   // for the same room cannot start duplicates; a replacement room gets a new
   // recording even when the previous room had an egress ID.
   if (template.recordVideo) {
-    const recordingClaim = await prisma.interviewSession.updateMany({
+    const recordingClaim = await tx.interviewSession.updateMany({
       where: {
         id: session.id,
+        status: InterviewStatus.IN_PROGRESS,
+        livekitRoomSid: roomSid,
         OR: [
           { recordingRoomSid: null },
           { recordingRoomSid: { not: roomSid } },
@@ -197,17 +170,17 @@ export async function POST(
     try {
       const egressId = await startRecording(roomName, session.id, roomSid);
       if (egressId) {
-        await prisma.interviewSession.updateMany({
+        await tx.interviewSession.updateMany({
           where: { id: session.id, recordingRoomSid: roomSid },
           data: { recordingEgressId: egressId },
         });
       }
     } catch (error) {
-      await prisma.interviewSession.updateMany({
+      await tx.interviewSession.updateMany({
         where: { id: session.id, recordingRoomSid: roomSid },
         data: { recordingRoomSid: null, recordingEgressId: null },
       });
-      await prisma.sessionEvent.create({
+      await tx.sessionEvent.create({
         data: {
           sessionId: session.id,
           type: "egress_failed",
@@ -218,6 +191,7 @@ export async function POST(
   }
 
   return joinResponse(jwt, roomName, session.id, template.maxDurationMinutes, template.questions.length);
+  }, { timeout: 30_000, maxWait: 10_000 });
 }
 
 function joinResponse(
@@ -241,23 +215,5 @@ function joinResponse(
   );
 }
 
-/** Template.competencies is free-form JSON; coerce defensively. */
-function normalizeCompetencies(
-  value: Prisma.JsonValue,
-): Array<{ key: string; label: string; description?: string }> {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap((item) => {
-    if (typeof item !== "object" || item === null || Array.isArray(item)) return [];
-    const record = item as Record<string, unknown>;
-    const key = typeof record.key === "string" ? record.key : null;
-    const label = typeof record.label === "string" ? record.label : key;
-    if (!key || !label) return [];
-    return [
-      {
-        key,
-        label,
-        description: typeof record.description === "string" ? record.description : undefined,
-      },
-    ];
-  });
-}
+
+export const POST = publicRoute(handlePost);
