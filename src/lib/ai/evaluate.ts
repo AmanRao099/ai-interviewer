@@ -65,7 +65,7 @@ export async function evaluateSession({
     where: { id: sessionId },
     include: {
       template: { include: { questions: { orderBy: { order: "asc" } } } },
-      turns: { orderBy: { index: "asc" } },
+      turns: { orderBy: [{ startMs: "asc" }, { index: "asc" }] },
       report: true,
     },
   });

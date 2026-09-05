@@ -26,7 +26,7 @@ export default async function SessionReportPage({
     include: {
       template: { select: { roleTitle: true, seniority: true, durationMinutes: true } },
       candidate: { select: { resumeUrl: true, linkedinUrl: true, phone: true } },
-      turns: { orderBy: { index: "asc" } },
+      turns: { orderBy: [{ startMs: "asc" }, { index: "asc" }] },
       integrityFlags: { orderBy: { atMs: "asc" } },
       report: {
         include: {

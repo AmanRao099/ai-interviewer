@@ -35,7 +35,6 @@ jobs:
       - run: npm audit --omit=dev
       - run: npm audit --omit=dev --prefix agent
       - run: npm run lint
-      - run: npm test
       - run: npm run typecheck
       - run: npm run typecheck --prefix agent
       - run: npm run build

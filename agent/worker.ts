@@ -15,6 +15,8 @@ import { buildInstructions } from "./prompt.js";
 import { jobSchema, type InterviewJob, type PendingTurn } from "./types.js";
 import { ShutdownGate } from "./shutdown-gate.js";
 import { FlushQueue } from "./flush-queue.js";
+import { QuestionTimeline } from "./question-timeline.js";
+import { InputTurnClock } from "./input-turn-clock.js";
 
 /**
  * LiveKit realtime interview agent (@livekit/agents v1).
@@ -56,16 +58,18 @@ export default defineAgent({
       tools: {
         advance_question: llm.tool({
           description:
-            "Call immediately before asking each planned question, so the transcript can be aligned to the interview plan.",
+            "Call before each new planned question; never for follow-ups or repeats.",
           parameters: z.object({
             order: z
               .number()
               .int()
-              .describe("The order number of the question you are about to ask"),
+              .describe("Question order from the plan"),
           }),
           execute: async ({ order }) => {
-            state.markQuestionAsked(order);
-            return `Now on question ${order} of ${job.questions.length}.`;
+            if (!state.markQuestionAsked(order)) {
+              return "Unknown question order. Use an order from the question plan.";
+            }
+            return `Current question: ${order}.`;
           },
         }),
         end_interview: llm.tool({
@@ -88,6 +92,19 @@ export default defineAgent({
     });
 
     const session = new voice.AgentSession({ llm: model });
+    const inputClock = new InputTurnClock();
+    // Gemini supplies the original timestamp on ChatMessage. OpenAI emits
+    // speech-start separately, so retain it until that input item is finalized.
+    if (voiceProvider() === "openai") {
+      session.on(voice.AgentSessionEventTypes.UserStateChanged, (ev) => {
+        if (ev.newState === "speaking") inputClock.start(ev.createdAt);
+      });
+      session.on(voice.AgentSessionEventTypes.UserInputTranscribed, (ev) => {
+        if (!ev.itemId) return;
+        inputClock.transcribed(ev.itemId, ev.createdAt);
+        if (ev.isFinal && !ev.transcript.trim()) inputClock.take(ev.itemId);
+      });
+    }
 
     // --- Transcript capture ------------------------------------------------
     // Both sides are recorded with millisecond offsets from session start, so
@@ -100,9 +117,12 @@ export default defineAgent({
       if (!text) return;
 
       if (item.role === "user") {
-        state.addTurn("CANDIDATE", text, { interrupted: false });
+        state.addTurn("CANDIDATE", text, {
+          interrupted: false,
+          createdAt: inputClock.take(item.id) ?? item.createdAt,
+        });
       } else if (item.role === "assistant") {
-        state.addTurn("AGENT", text, { interrupted: item.interrupted });
+        state.addTurn("AGENT", text, { interrupted: item.interrupted, createdAt: item.createdAt });
       }
     });
 
@@ -172,6 +192,8 @@ export default defineAgent({
       if (disconnectTimer) clearTimeout(disconnectTimer);
       await state.flush(true);
       await session.close().catch(() => {});
+      // Provider-reported usage only: no transcript, audio, or credentials.
+      console.log("[agent] session usage", JSON.stringify(session.usage));
     });
   },
 });
@@ -184,7 +206,7 @@ class InterviewState {
   private readonly startedAt = Date.now();
   private readonly pending = new FlushQueue<PendingTurn>();
   private nextIndex: number;
-  private currentQuestionId: string | null = null;
+  private readonly questionTimeline = new QuestionTimeline();
   private questionsAsked = 0;
   private ending: string | null = null;
   private readonly shutdownGate = new ShutdownGate();
@@ -203,8 +225,10 @@ class InterviewState {
 
   markQuestionAsked(order: number) {
     const question = this.job.questions.find((q) => q.order === order);
-    this.currentQuestionId = question?.id ?? null;
+    if (!question) return false;
+    this.questionTimeline.mark(question.id, Date.now());
     this.questionsAsked = Math.max(this.questionsAsked, order);
+    return true;
   }
 
   markEnding(reason: string) {
@@ -218,19 +242,20 @@ class InterviewState {
   addTurn(
     speaker: PendingTurn["speaker"],
     text: string,
-    opts: { interrupted?: boolean } = {},
+    opts: { interrupted?: boolean; createdAt?: number } = {},
   ) {
     const trimmed = text.trim();
     if (!trimmed) return;
+    const createdAt = opts.createdAt ?? Date.now();
 
     this.pending.push({
       index: this.nextIndex++,
       speaker,
       text: trimmed,
-      startMs: Date.now() - this.startedAt,
+      startMs: Math.max(0, Math.floor(createdAt - this.startedAt)),
       endMs: null,
       interrupted: opts.interrupted ?? false,
-      questionSpecId: speaker === "CANDIDATE" ? this.currentQuestionId : null,
+      questionSpecId: speaker === "CANDIDATE" ? this.questionTimeline.questionAt(createdAt) : null,
     });
 
     if (this.pending.length >= FLUSH_BATCH_SIZE) void this.flush();

@@ -71,8 +71,19 @@ export function createRealtimeModel(
       // evidence, and the agent's are needed to align answers to questions.
       inputAudioTranscription: {},
       outputAudioTranscription: {},
-      // Long interviews would otherwise overflow the context window.
-      contextWindowCompression: { slidingWindow: {} },
+      realtimeInputConfig: {
+        automaticActivityDetection: {
+          // Interview answers include thinking pauses; allow these before replying.
+          silenceDurationMs: 1800,
+          prefixPaddingMs: 300,
+        },
+      },
+      // Bound accumulated audio context without restarting the live connection.
+      // Older conversation detail may be evicted; persisted transcripts are unaffected.
+      contextWindowCompression: {
+        triggerTokens: "16000",
+        slidingWindow: { targetTokens: "8000" },
+      },
     });
   }
 
@@ -84,11 +95,9 @@ export function createRealtimeModel(
     inputAudioTranscription: { model: "whisper-1", language: job.language.slice(0, 2) },
     inputAudioNoiseReduction: { type: "near_field" },
     turnDetection: {
-      type: "server_vad",
-      threshold: 0.55,
-      // Long enough that a thinking pause is not mistaken for end-of-turn.
-      silence_duration_ms: 900,
-      prefix_padding_ms: 300,
+      type: "semantic_vad",
+      // Wait for a complete thought instead of treating a short pause as an answer.
+      eagerness: "low",
       create_response: true,
       interrupt_response: job.interruptible,
     },

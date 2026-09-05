@@ -116,7 +116,7 @@ export function InterviewClient({
         token={connection.token}
         serverUrl={connection.serverUrl}
         connect
-        audio
+          audio={{ echoCancellation: true, noiseSuppression: true, autoGainControl: true }}
         video
         onDisconnected={() => void handleDisconnected()}
         onError={(e) => {

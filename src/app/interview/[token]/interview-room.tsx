@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   BarVisualizer,
   isTrackReference,
@@ -16,40 +16,9 @@ import { Track } from "livekit-client";
 import { Button } from "@/components/ui";
 import { cn, formatDuration } from "@/lib/utils";
 import type { CandidateView } from "@/server/interview-access";
+import { updateLiveTurns, type LiveTurn } from "@/lib/live-transcript";
 
-type Turn = {
-  speaker: "AGENT" | "CANDIDATE" | "SYSTEM";
-  text: string;
-  startMs: number;
-};
-
-// Cross-browser SpeechRecognition types
-interface SpeechRecognitionInstance {
-  continuous: boolean;
-  interimResults: boolean;
-  lang: string;
-  onresult: ((event: { resultIndex: number; results: { length: number; [index: number]: { isFinal: boolean; [index: number]: { transcript: string } } } }) => void) | null;
-  onerror: ((event: { error: string }) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-  abort: () => void;
-}
-
-type SpeechRecognitionConstructor = new () => SpeechRecognitionInstance;
-
-/**
- * The live interview surface. Rendered inside `<LiveKitRoom>`, so every hook
- * here has room context.
- *
- * Realtime transcription architecture:
- *   1. Client-Side Instant Speech Recognition: Web Speech API transcribes candidate
- *      speech with zero latency (~50ms) so words appear live as they are spoken.
- *   2. Server-Side LiveKit Stream: Receives interviewer voice agent transcription
- *      and acts as a seamless fallback if browser STT is unavailable.
- *   3. Authoritative Agent Turns: Agent worker writes turns to database on turn completion.
- *   4. Redundant Local Buffer: Flushed to /buffer periodically and on disconnect.
- */
+/** LiveKit provides both speakers' streaming transcripts and the agent persists final turns. */
 export function InterviewRoom({
   token,
   session,
@@ -69,11 +38,6 @@ export function InterviewRoom({
   const [endError, setEndError] = useState<string | null>(null);
   const [showTranscript, setShowTranscript] = useState(true);
 
-  // Client-side real-time STT state
-  const [localCandidateTurns, setLocalCandidateTurns] = useState<Turn[]>([]);
-  const [interimCandidateText, setInterimCandidateText] = useState<string>("");
-  const [sttSupported, setSttSupported] = useState<boolean>(true);
-
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   const brand = session.organization.brandColor;
 
@@ -90,141 +54,32 @@ export function InterviewRoom({
     return () => clearInterval(id);
   }, [startedAt]);
 
-  // --- Browser-side real-time live Speech Recognition ----------------------
-  useEffect(() => {
-    if (typeof window === "undefined") return;
+  // Use the same transcription stream the voice agent hears. Mixing browser
+  // recognition completion times with agent timestamps shifts answers forward.
+  const [transcriptSnapshot, setTranscriptSnapshot] = useState(() => ({
+    source: transcriptions,
+    identity: localParticipant?.identity,
+    turns: updateLiveTurns([], transcriptions, localParticipant?.identity, startedAt),
+  }));
+  if (transcriptSnapshot.source !== transcriptions || transcriptSnapshot.identity !== localParticipant?.identity) {
+    setTranscriptSnapshot({
+      source: transcriptions,
+      identity: localParticipant?.identity,
+      turns: updateLiveTurns(transcriptSnapshot.turns, transcriptions, localParticipant?.identity, startedAt),
+    });
+  }
+  const turns = transcriptSnapshot.turns;
 
-    const SpeechRecognitionClass = (
-      (window as unknown as { SpeechRecognition?: SpeechRecognitionConstructor }).SpeechRecognition ||
-      (window as unknown as { webkitSpeechRecognition?: SpeechRecognitionConstructor }).webkitSpeechRecognition
-    );
-
-    if (!SpeechRecognitionClass) {
-      setSttSupported(false);
-      return;
-    }
-
-    let recognition: SpeechRecognitionInstance | null = null;
-    let isMounted = true;
-    let restartTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const startRecognition = () => {
-      if (!isMounted || ending) return;
-      try {
-        recognition = new SpeechRecognitionClass();
-        recognition.continuous = true;
-        recognition.interimResults = true;
-        recognition.lang = session.interview.language || "en-US";
-
-        recognition.onresult = (event) => {
-          if (!isMounted) return;
-          let interim = "";
-
-          for (let i = event.resultIndex; i < event.results.length; i++) {
-            const item = event.results[i];
-            if (!item) continue;
-            const transcriptText = item[0]?.transcript?.trim() ?? "";
-            if (!transcriptText) continue;
-
-            if (item.isFinal) {
-              setLocalCandidateTurns((prev) => [
-                ...prev,
-                {
-                  speaker: "CANDIDATE",
-                  text: transcriptText,
-                  startMs: Math.max(0, Date.now() - startedAt),
-                },
-              ]);
-              setInterimCandidateText("");
-            } else {
-              interim = interim ? `${interim} ${transcriptText}` : transcriptText;
-            }
-          }
-
-          if (interim) {
-            setInterimCandidateText(interim);
-          }
-        };
-
-        recognition.onerror = (event) => {
-          if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-            setSttSupported(false);
-          }
-        };
-
-        recognition.onend = () => {
-          if (isMounted && !ending) {
-            restartTimer = setTimeout(() => {
-              startRecognition();
-            }, 250);
-          }
-        };
-
-        recognition.start();
-      } catch {
-        setSttSupported(false);
-      }
-    };
-
-    startRecognition();
-
-    return () => {
-      isMounted = false;
-      if (restartTimer) clearTimeout(restartTimer);
-      try {
-        recognition?.abort();
-      } catch {
-        // ignore
-      }
-    };
-  }, [session.interview.language, startedAt, ending]);
-
-  // --- Agent (interviewer) turns from LiveKit stream -----------------------
-  const agentTurns: Turn[] = useMemo(
-    () =>
-      transcriptions
-        .filter((t) => t.participantInfo.identity !== localParticipant?.identity)
-        .map((t) => ({
-          speaker: "AGENT" as const,
-          text: t.text,
-          startMs: Math.max(0, t.streamInfo.timestamp - startedAt),
-        })),
-    [transcriptions, localParticipant?.identity, startedAt],
-  );
-
-  // Fallback candidate turns from LiveKit stream (if browser STT unsupported)
-  const serverCandidateTurns: Turn[] = useMemo(
-    () =>
-      transcriptions
-        .filter((t) => t.participantInfo.identity === localParticipant?.identity)
-        .map((t) => ({
-          speaker: "CANDIDATE" as const,
-          text: t.text,
-          startMs: Math.max(0, t.streamInfo.timestamp - startedAt),
-        })),
-    [transcriptions, localParticipant?.identity, startedAt],
-  );
-
-  // --- Unified chronological turn list ------------------------------------
-  const turns: Turn[] = useMemo(() => {
-    const candidateTurns =
-      sttSupported && localCandidateTurns.length > 0
-        ? localCandidateTurns
-        : serverCandidateTurns;
-
-    return [...agentTurns, ...candidateTurns].sort((a, b) => a.startMs - b.startMs);
-  }, [agentTurns, localCandidateTurns, serverCandidateTurns, sttSupported]);
-
-  const turnsRef = useRef<Turn[]>([]);
+  const turnsRef = useRef<LiveTurn[]>([]);
   const hardCapRequested = useRef(false);
   useEffect(() => {
-    turnsRef.current = turns;
+    turnsRef.current = turns.filter((turn) => turn.text.trim());
   }, [turns]);
 
   // Auto-scroll to latest speech
   useEffect(() => {
     transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [turns, interimCandidateText, agentState]);
+  }, [turns, agentState]);
 
   // --- Fallback buffer flush ----------------------------------------------
   useEffect(() => {
@@ -390,14 +245,14 @@ export function InterviewRoom({
           </div>
 
           <div className="flex-1 space-y-3 overflow-y-auto px-4 py-3">
-            {turns.length === 0 && !interimCandidateText ? (
+            {turns.length === 0 ? (
               <p className="text-sm text-white/40">
                 The interviewer will begin shortly. Your words appear here live as you speak.
               </p>
             ) : (
               <>
-                {turns.map((turn, i) => (
-                  <div key={i} className="text-sm">
+                {turns.filter((turn) => turn.text.trim()).map((turn) => (
+                  <div key={turn.id} className="text-sm">
                     <span
                       className={cn(
                         "mb-0.5 block text-xs font-medium",
@@ -410,19 +265,8 @@ export function InterviewRoom({
                   </div>
                 ))}
 
-                {/* Instant Real-Time Interim Speech Display */}
-                {interimCandidateText && (
-                  <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/30 p-3 text-sm transition-all animate-pulse">
-                    <span className="mb-1 flex items-center gap-1.5 text-xs font-semibold text-emerald-400">
-                      <span className="size-2 rounded-full bg-emerald-400 animate-ping" />
-                      You (speaking…)
-                    </span>
-                    <p className="text-white/95 leading-relaxed italic">{interimCandidateText}</p>
-                  </div>
-                )}
-
                 {/* Agent speaking indicator when speech has started */}
-                {agentState === "speaking" && !interimCandidateText && (
+                {agentState === "speaking" && (
                   <div className="flex items-center gap-2 py-1 text-xs text-indigo-300 animate-pulse">
                     <span className="size-2 rounded-full bg-indigo-400 animate-ping" />
                     <span>Interviewer speaking…</span>

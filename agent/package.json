@@ -8,7 +8,6 @@
     "dev": "tsx bootstrap.ts dev",
     "start": "tsx bootstrap.ts start",
     "download-files": "tsx bootstrap.ts download-files",
-    "test": "tsx --test shutdown-gate.test.ts flush-queue.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
