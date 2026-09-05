@@ -20,6 +20,9 @@ export const questionSchema = z.object({
 
 export const jobSchema = z.object({
   sessionId: z.string(),
+  roomSid: z.string(),
+  jobId: z.string(),
+  sessionStartedAt: z.number(),
   templateId: z.string(),
   nextTranscriptIndex: z.number().int().min(0).default(0),
   candidateName: z.string(),

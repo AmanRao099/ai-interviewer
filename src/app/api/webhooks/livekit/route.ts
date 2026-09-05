@@ -1,9 +1,10 @@
-import { InterviewStatus } from "@prisma/client";
+import { publicRoute, readText } from "@/server/http";
+import { createHash } from "node:crypto";
 import { EgressStatus } from "livekit-server-sdk";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { stopRecording, webhookReceiver } from "@/lib/livekit";
-import { enqueueBackgroundJob, JOB_EVALUATE } from "@/server/background-jobs";
+import { finishInterviewRoom } from "@/server/session-lifecycle";
 import {
   claimWebhookEvent,
   completeWebhookEvent,
@@ -20,13 +21,13 @@ export const dynamic = "force-dynamic";
  * LiveKit retries on non-2xx. Processing stays attached to the request so a
  * failure can be reported and retried instead of being lost after an early ACK.
  */
-export async function POST(req: Request) {
+async function handlePost(req: Request) {
   const authHeader = req.headers.get("Authorization");
   if (!authHeader) {
     return NextResponse.json({ ok: false, error: "Missing signature" }, { status: 401 });
   }
 
-  const raw = await req.text();
+  const raw = await readText(req, 1_000_000);
 
   let event;
   try {
@@ -35,7 +36,7 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, error: "Invalid signature" }, { status: 401 });
   }
 
-  const eventId = event.id ?? `${event.event}-${event.createdAt ?? Date.now()}`;
+  const eventId = event.id || createHash("sha256").update(raw).digest("hex");
 
   const claim = await claimWebhookEvent({
     source: "livekit",
@@ -67,8 +68,9 @@ export async function POST(req: Request) {
     }
 
     case "room_finished": {
-      if (roomName) {
-        await finishSession(roomName, event.room?.sid);
+      if (roomName && event.room?.sid) {
+        const finished = await finishInterviewRoom(roomName, event.room.sid);
+        if (finished?.recordingEgressId) await stopRecording(finished.recordingEgressId);
       }
       break;
     }
@@ -86,10 +88,10 @@ export async function POST(req: Request) {
       break;
     }
 
-    await completeWebhookEvent("livekit", eventId);
+    await completeWebhookEvent("livekit", eventId, claim.lease);
     return NextResponse.json({ ok: true });
   } catch (error) {
-    await failWebhookEvent("livekit", eventId, error).catch(console.error);
+    await failWebhookEvent("livekit", eventId, error, claim.lease).catch(console.error);
     return NextResponse.json({ ok: false, error: "Webhook processing failed" }, { status: 500 });
   }
 }
@@ -114,66 +116,16 @@ async function markAgent(roomName: string, identity: string) {
  * Room closed -> stop recording, compute duration, and durably enqueue
  * evaluation. The webhook stays short; the database job survives process loss.
  */
-async function finishSession(roomName: string, roomSid?: string) {
-  const session = await prisma.interviewSession.findUnique({
-    where: { livekitRoomName: roomName },
-    include: {
-      template: { select: { roleTitle: true } },
-      organization: { select: { name: true, brandColor: true } },
-      createdBy: { select: { email: true, name: true } },
-    },
-  });
-  if (!session) return;
-  // A replacement room may reuse the stable room name. Never let a delayed
-  // room_finished event from the old SID finalize the new active room.
-  if (roomSid && session.livekitRoomSid && roomSid !== session.livekitRoomSid) return;
-  if (
-    session.status === InterviewStatus.COMPLETED ||
-    session.status === InterviewStatus.EXPIRED ||
-    session.status === InterviewStatus.ABANDONED ||
-    session.status === InterviewStatus.FAILED ||
-    session.status === InterviewStatus.PENDING
-  ) return;
-
-  // Claim finalization before side effects. A revoke commits EXPIRED first and
-  // therefore cannot race this transition into evaluation.
-  if (session.status === InterviewStatus.IN_PROGRESS) {
-    const claim = await prisma.interviewSession.updateMany({
-      where: { id: session.id, status: InterviewStatus.IN_PROGRESS },
-      data: { status: InterviewStatus.PROCESSING },
-    });
-    if (claim.count === 0) return;
-  }
-
-  if (session.recordingEgressId) {
-    await stopRecording(session.recordingEgressId);
-  }
-
-  const endedAt = new Date();
-  const durationSec = session.startedAt
-    ? Math.round((endedAt.getTime() - session.startedAt.getTime()) / 1000)
-    : null;
-
-  await prisma.interviewSession.update({
-    where: { id: session.id },
-    data: {
-      endedAt: session.endedAt ?? endedAt,
-      durationSec: session.durationSec ?? durationSec,
-    },
-  });
-
-  await enqueueBackgroundJob(session.id, JOB_EVALUATE);
-}
-
 async function attachRecording(egressId: string, objectKey: string) {
   const session = await prisma.interviewSession.findFirst({
     where: { recordingEgressId: egressId },
-    select: { id: true },
+    select: { id: true, recordingRoomSid: true },
   });
-  if (!session) return;
+  if (!session || objectKey !== `sessions/${session.id}/${session.recordingRoomSid}.mp4`) return;
 
-  await prisma.interviewSession.update({
-    where: { id: session.id },
+  await prisma.interviewSession.updateMany({
+    where: { id: session.id, recordingEgressId: egressId, recordingRoomSid: session.recordingRoomSid },
     data: { recordingObjectKey: objectKey },
   });
 }
+export const POST = publicRoute(handlePost);

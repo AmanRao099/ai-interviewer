@@ -1,3 +1,5 @@
+import { publicRoute, readJson } from "@/server/http";
+import { rateLimitRequest } from "@/server/rate-limit";
 import { InterviewStatus, Prisma } from "@prisma/client";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
@@ -25,11 +27,12 @@ const payloadSchema = z.object({
  * browser buffer is untrusted recovery evidence, so it is stored separately
  * and never inserted into TranscriptTurn or consumed by evaluation.
  */
-export async function POST(
+async function handlePOST(
   req: Request,
   { params }: { params: Promise<{ token: string }> },
 ) {
   const { token } = await params;
+  await rateLimitRequest(req, "buffer", token, 12);
   const result = await resolveInterviewToken(token, { allowProcessing: true });
 
   // A completed session is a normal outcome for a late beacon — accept quietly
@@ -38,7 +41,7 @@ export async function POST(
     return NextResponse.json({ ok: true, ignored: true }, { status: 202 });
   }
 
-  const body = await req.json().catch(() => null);
+  const body = await readJson(req);
   const parsed = payloadSchema.safeParse(body);
   if (!parsed.success) {
     return NextResponse.json(
@@ -57,8 +60,8 @@ export async function POST(
     return NextResponse.json({ ok: true, ignored: true }, { status: 202 });
   }
 
-  await prisma.interviewSession.update({
-    where: { id: sessionId },
+  await prisma.interviewSession.updateMany({
+    where: { id: sessionId, status: { in: [InterviewStatus.IN_PROGRESS, InterviewStatus.PROCESSING] } },
     data: {
       fallbackBuffer: {
         reason: buffer.reason,
@@ -72,3 +75,4 @@ export async function POST(
 
   return NextResponse.json({ ok: true, persisted: buffer.turns.length });
 }
+export const POST = publicRoute(handlePOST);

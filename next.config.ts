@@ -1,4 +1,7 @@
 import type { NextConfig } from "next";
+import { validateProductionEnv } from "./src/lib/production-env";
+
+validateProductionEnv(process.env);
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
@@ -24,7 +27,7 @@ const nextConfig: NextConfig = {
         source: "/(.*)",
         headers: [
           { key: "X-Content-Type-Options", value: "nosniff" },
-          { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+          { key: "Referrer-Policy", value: "no-referrer" },
           { key: "X-Frame-Options", value: "DENY" },
           {
             key: "Content-Security-Policy",

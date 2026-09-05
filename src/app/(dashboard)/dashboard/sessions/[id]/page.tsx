@@ -2,6 +2,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { EvaluationStatus } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
+import { canEvaluate, hasRole } from "@/lib/access-policy";
 import { requireOrg } from "@/server/auth";
 import { Badge, Card, CardBody, CardHeader, CardTitle } from "@/components/ui";
 import { RecommendationBadge, StatusBadge } from "@/components/status";
@@ -40,6 +41,7 @@ export default async function SessionReportPage({
   if (!session) notFound();
 
   const report = session.report;
+  const evaluationAllowed = canEvaluate(session) && Boolean(session.transcriptFinalizedAt) && hasRole(ctx.role, "RECRUITER") && report?.status !== "RUNNING" && report?.status !== "READY";
   const interview = readTemplateSnapshot(session.templateSnapshot);
 
   return (
@@ -59,7 +61,7 @@ export default async function SessionReportPage({
           </p>
         </div>
         <div className="flex items-center gap-3">
-          {session.turns.length > 0 && (
+          {evaluationAllowed && (
             <SessionEvaluateButton
               sessionId={session.id}
               label={
@@ -103,7 +105,7 @@ export default async function SessionReportPage({
                         ? "This candidate's interview link expired before they joined."
                         : "The transcript is being analysed. This usually takes under a minute.")}
               </p>
-              {session.turns.length > 0 && (
+              {evaluationAllowed && (
                 <div className="mt-6 flex justify-center">
                   <SessionEvaluateButton
                     sessionId={session.id}

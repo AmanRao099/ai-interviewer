@@ -8,6 +8,7 @@ import { assertRole, requireOrg } from "@/server/auth";
 import { generateRubricPlan } from "@/lib/ai/rubric";
 import { questionKindEnum, type RubricPlan } from "@/lib/ai/schemas";
 import { actionError, actionOk, type ActionResult } from "@/server/result";
+import { consumeRateLimit } from "@/server/rate-limit";
 import { entityId } from "@/lib/validation";
 
 const seniorityEnum = z.enum(["INTERN", "JUNIOR", "MID", "SENIOR", "STAFF", "PRINCIPAL"]);
@@ -41,6 +42,7 @@ export async function draftTemplateFromJobDescription(
   const parsed = draftInput.safeParse(raw);
   if (!parsed.success) return actionError(parsed.error.issues[0]?.message ?? "Invalid input");
 
+  try { await consumeRateLimit("rubric", ctx.organization.id, 5); } catch { return actionError("Too many requests. Please try again shortly."); }
   try {
     const plan = await generateRubricPlan({
       roleTitle: parsed.data.roleTitle,
@@ -53,11 +55,8 @@ export async function draftTemplateFromJobDescription(
     });
     return actionOk(plan);
   } catch (error) {
-    return actionError(
-      error instanceof Error
-        ? `Rubric generation failed: ${error.message}`
-        : "Rubric generation failed",
-    );
+    console.error("[rubric] generation failed", error);
+    return actionError("Rubric generation failed. Please try again.");
   }
 }
 
@@ -115,6 +114,8 @@ export async function saveTemplate(
   const parsed = saveInput.safeParse(raw);
   if (!parsed.success) return actionError(parsed.error.issues[0]?.message ?? "Invalid input");
   const input = parsed.data;
+  if (new Set(input.competencies.map((c) => c.key)).size !== input.competencies.length) return actionError("Competency keys must be unique.");
+  if (input.questions.some((q) => !input.competencies.some((c) => c.key === q.competencyKey))) return actionError("Every question must use a defined competency.");
 
   const scalars = {
     organizationId: ctx.organization.id,
@@ -158,6 +159,7 @@ export async function saveTemplate(
 
   const id = await prisma.$transaction(async (tx) => {
     if (input.id) {
+      await tx.$queryRaw`SELECT "id" FROM "InterviewTemplate" WHERE "id" = ${input.id} AND "organizationId" = ${ctx.organization.id} FOR UPDATE`;
       // Ownership check inside the transaction: never trust the id from the client.
       const owned = await tx.interviewTemplate.findFirst({
         where: { id: input.id, organizationId: ctx.organization.id },

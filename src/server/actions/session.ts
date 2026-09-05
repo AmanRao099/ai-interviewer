@@ -16,15 +16,17 @@ import { closeRoom, roomNameForSession } from "@/lib/livekit";
 import { actionError, actionOk, type ActionResult } from "@/server/result";
 import { entityId } from "@/lib/validation";
 import { snapshotTemplate } from "@/server/template-snapshot";
-import { enqueueBackgroundJob, inviteEmailJobKind, JOB_EVALUATE } from "@/server/background-jobs";
-import { evaluateSession } from "@/lib/ai/evaluate";
+import { enqueueBackgroundJob, inviteEmailJobKind, retryFailedJob, JOB_EVALUATE } from "@/server/background-jobs";
+import { canEvaluate } from "@/lib/access-policy";
+import { consumeRateLimit } from "@/server/rate-limit";
+import { serverEnv } from "@/lib/env";
 
 const candidateInput = z.object({
   name: z.string().min(1).max(120),
   email: z.string().email(),
   phone: z.string().max(40).optional(),
-  resumeUrl: z.string().url().optional().or(z.literal("")),
-  linkedinUrl: z.string().url().optional().or(z.literal("")),
+  resumeUrl: z.string().url().regex(/^https?:\/\//i, "Use an HTTP or HTTPS URL").optional().or(z.literal("")),
+  linkedinUrl: z.string().url().regex(/^https?:\/\//i, "Use an HTTP or HTTPS URL").optional().or(z.literal("")),
 });
 
 const inviteInput = z.object({
@@ -69,6 +71,7 @@ export async function createInvites(
   if (template.questions.length === 0)
     return actionError("This template has no questions yet.");
 
+  try { await consumeRateLimit("invite", ctx.organization.id, 60); } catch { return actionError("Too many requests. Please try again shortly."); }
   const results: InviteResult[] = [];
   const expiresAt = inviteExpiry();
 
@@ -112,31 +115,22 @@ export async function createInvites(
               candidateName: candidate.name,
               candidateEmail: candidate.email,
               questionsPlanned: template.questions.length,
+              retentionUntil: new Date(Date.now() + serverEnv().INTERVIEW_RETENTION_DAYS * 86400_000),
               templateSnapshot: snapshotTemplate(template),
             },
           });
+          if (input.sendEmail) await tx.backgroundJob.create({ data: { sessionId: session.id, kind: inviteEmailJobKind(expiresAt) } });
           return { candidate, session };
         },
       );
 
       const url = inviteUrl(token);
-      let emailError: string | undefined;
-
-      if (input.sendEmail) {
-        try {
-          await enqueueBackgroundJob(session.id, inviteEmailJobKind(expiresAt));
-        } catch (error) {
-          emailError = error instanceof Error ? error.message : "Could not queue invitation email";
-        }
-      }
-
       results.push({
         candidateEmail: candidate.email,
         sessionId: session.id,
         url,
         emailed: false,
-        emailQueued: input.sendEmail && !emailError,
-        emailError,
+        emailQueued: input.sendEmail,
       });
     } catch (error) {
       if (error instanceof QuotaError) {
@@ -149,12 +143,13 @@ export async function createInvites(
         })));
         break;
       }
+      console.error("[invite] creation failed", error);
       results.push({
         candidateEmail: c.email,
         sessionId: "",
         url: "",
         emailed: false,
-        emailError: error instanceof Error ? error.message : "Failed to create invite",
+        emailError: "Failed to create invite",
       });
     }
   }
@@ -164,7 +159,7 @@ export async function createInvites(
   return actionOk(results);
 }
 
-/** Re-sends the existing link and extends its expiry. Does not consume quota. */
+/** Rotates the bearer and queues a fresh invitation atomically. Does not consume quota. */
 export async function resendInvite(sessionId: string): Promise<ActionResult<null>> {
   const ctx = await requireOrg();
   assertRole(ctx, MemberRole.RECRUITER);
@@ -178,18 +173,23 @@ export async function resendInvite(sessionId: string): Promise<ActionResult<null
     return actionError("This interview has already started or finished.");
 
   const expiresAt = inviteExpiry();
-  const transitioned = await prisma.interviewSession.updateMany({
+  const replacementToken = createInviteToken();
+  const transitioned = await prisma.$transaction(async (tx) => {
+    const updated = await tx.interviewSession.updateMany({
     where: {
       id: session.id,
       organizationId: ctx.organization.id,
       status: session.status,
+      token: session.token,
     },
-    data: { expiresAt, status: InterviewStatus.PENDING },
+    data: { expiresAt, token: inviteTokenStorageKey(replacementToken), status: InterviewStatus.PENDING },
+  });
+    if (updated.count) await tx.backgroundJob.create({ data: { sessionId: session.id, kind: inviteEmailJobKind(expiresAt) } });
+    return updated;
   });
   if (transitioned.count === 0)
     return actionError("The interview state changed. Refresh and try again.");
 
-  await enqueueBackgroundJob(session.id, inviteEmailJobKind(expiresAt));
 
   revalidatePath("/dashboard/candidates");
   return actionOk(null);
@@ -298,17 +298,22 @@ export async function triggerEvaluation(
 
   const session = await prisma.interviewSession.findFirst({
     where: { id: sessionId, organizationId: ctx.organization.id },
-    select: { id: true, status: true },
+    select: { id: true, status: true, endedAt: true, transcriptFinalizedAt: true },
   });
   if (!session) return actionError("Session not found");
 
   try {
-    const outcome = await evaluateSession({ sessionId });
+    if (!canEvaluate(session) || !session.transcriptFinalizedAt) return actionError("The interview must be finalized before evaluation.");
+    try { await consumeRateLimit("evaluate", ctx.organization.id, 5); } catch { return actionError("Too many requests. Please try again shortly."); }
+    await enqueueBackgroundJob(sessionId, JOB_EVALUATE);
+    await retryFailedJob(sessionId, JOB_EVALUATE);
+    const report = await prisma.evaluationReport.findUnique({ where: { sessionId }, select: { id: true } });
     revalidatePath(`/dashboard/sessions/${sessionId}`);
     revalidatePath("/dashboard/candidates");
     revalidatePath("/dashboard");
-    return actionOk({ reportId: outcome.reportId });
+    return actionOk({ reportId: report?.id ?? "" });
   } catch (error) {
-    return actionError(error instanceof Error ? error.message : "Evaluation failed");
+    console.error("[evaluation] enqueue failed", error);
+    return actionError("Could not queue evaluation. Please try again.");
   }
 }

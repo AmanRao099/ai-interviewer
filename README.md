@@ -128,9 +128,11 @@ For local development, LiveKit Cloud cannot reach `localhost` webhooks — use a
    and a private rubric per question. Recruiter edits, then publishes.
 2. Recruiter invites candidates → one `InterviewSession` per candidate with a signed token.
 3. Candidate opens `/interview/[token]` → consent, device check, then `POST .../join` creates
-   the LiveKit room stamped with the job context and returns a scoped access token.
-4. The agent worker picks up the job, reads the room metadata, and conducts the interview.
-   Turns stream to `/api/internal/transcript`.
+   the LiveKit room with only safe session identifiers and returns a scoped access token.
+4. The agent worker fetches private configuration from `/api/internal/agent-config` using
+   service authentication and current room/job authorization, then conducts the interview.
+   Turns stream to `/api/internal/transcript`; shutdown seals them via
+   `/api/internal/transcript-finalize` before evaluation may run.
 5. Room closes → `room_finished` webhook → durable database job → `evaluateSession` →
    `EvaluationReport` with per-question scores, verified quotes, and a recommendation.
 6. Recruiter reads the report at `/dashboard/sessions/[id]` with video ⇄ transcript sync.
@@ -142,12 +144,17 @@ For local development, LiveKit Cloud cannot reach `localhost` webhooks — use a
 | `npm run dev` | Next.js dev server |
 | `npm run build` | `prisma generate` + production build |
 | `npm run typecheck` | TypeScript, no emit |
+| `npm test` | Unit/security tests and isolated real-Postgres concurrency tests (Node 22.15+) |
+| `npm test --prefix agent` | Agent turn ownership, flush, transport and shutdown tests |
 | `npm run db:migrate` | Create and apply a migration |
 | `npm run db:studio` | Prisma Studio |
 | `npm run agent:dev` | Agent worker with reload |
 | `npm run agent:start` | Agent worker, production mode |
 
 ## Deployment
+
+Read the [production release gate and migration runbook](docs/production-hardening.md).
+A successful build alone is not a production-readiness certification.
 
 **App** — Vercel or any Node host. Set every variable from `.env.example`. `npm run build`
 runs `prisma generate` first. Run `npm run db:deploy` before starting the new release. Vercel

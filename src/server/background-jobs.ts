@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import type { BackgroundJob } from "@prisma/client";
 import "server-only";
 import { EvaluationStatus, InterviewStatus } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
@@ -17,22 +19,16 @@ const MAX_ATTEMPTS = 3;
 const LOCK_TIMEOUT_MS = 10 * 60_000;
 
 export async function enqueueBackgroundJob(sessionId: string, kind: string): Promise<void> {
-  await prisma.backgroundJob.upsert({
-    where: { sessionId_kind: { sessionId, kind } },
-    create: { sessionId, kind },
-    update: {
-      status: "PENDING",
-      attempts: 0,
-      runAfter: new Date(),
-      lockedAt: null,
-      lastError: null,
-    },
-  });
+  await prisma.backgroundJob.createMany({ data: [{ sessionId, kind }], skipDuplicates: true });
+}
 
-  // Automatically trigger processing in background without blocking caller
-  void processBackgroundJobs(3).catch((err) => {
-    console.error("[background-jobs] auto-trigger failed:", err);
+/** Deliberate operator retry; normal enqueue never revives failed/completed work. */
+export async function retryFailedJob(sessionId: string, kind: string): Promise<boolean> {
+  const result = await prisma.backgroundJob.updateMany({
+    where: { sessionId, kind, status: "FAILED" },
+    data: { status: "PENDING", attempts: 0, runAfter: new Date(), leaseToken: null, lockedAt: null, lastError: null },
   });
+  return result.count === 1;
 }
 
 export async function processBackgroundJobs(limit = 5): Promise<{
@@ -51,21 +47,21 @@ export async function processBackgroundJobs(limit = 5): Promise<{
 
     try {
       await runJob(job.kind, job.sessionId);
-      await prisma.backgroundJob.update({
-        where: { id: job.id },
-        data: { status: "COMPLETED", lockedAt: null, lastError: null },
+      await prisma.backgroundJob.updateMany({
+        where: { id: job.id, status: "RUNNING", leaseToken: job.leaseToken },
+        data: { status: "COMPLETED", lockedAt: null, leaseToken: null, lastError: null },
       });
       completed += 1;
     } catch (error) {
       const message = errorMessage(error);
       const terminal = job.attempts >= MAX_ATTEMPTS;
-      await prisma.backgroundJob.update({
-        where: { id: job.id },
+      await prisma.backgroundJob.updateMany({
+        where: { id: job.id, status: "RUNNING", leaseToken: job.leaseToken },
         data: terminal
-          ? { status: "FAILED", lockedAt: null, lastError: message }
+          ? { status: "FAILED", lockedAt: null, leaseToken: null, lastError: message }
           : {
               status: "PENDING",
-              lockedAt: null,
+              lockedAt: null, leaseToken: null,
               lastError: message,
               runAfter: new Date(Date.now() + job.attempts * 60_000),
             },
@@ -77,31 +73,21 @@ export async function processBackgroundJobs(limit = 5): Promise<{
   return { processed, completed, failed };
 }
 
-async function claimNextJob() {
+export async function claimNextJob() {
   const now = new Date();
-  const staleLock = new Date(now.getTime() - LOCK_TIMEOUT_MS);
-  const candidate = await prisma.backgroundJob.findFirst({
-    where: {
-      attempts: { lt: MAX_ATTEMPTS },
-      OR: [
-        { status: "PENDING", runAfter: { lte: now } },
-        { status: "RUNNING", lockedAt: { lt: staleLock } },
-      ],
-    },
-    orderBy: { runAfter: "asc" },
+  const stale = new Date(now.getTime() - LOCK_TIMEOUT_MS);
+  return prisma.$transaction(async (tx) => {
+    await tx.backgroundJob.updateMany({ where: { status: "RUNNING", lockedAt: { lt: stale }, attempts: { gte: MAX_ATTEMPTS } },
+      data: { status: "FAILED", lockedAt: null, leaseToken: null, lastError: "Worker lease expired at maximum attempts" } });
+    const rows = await tx.$queryRaw<BackgroundJob[]>`
+      SELECT * FROM "BackgroundJob" WHERE "attempts" < ${MAX_ATTEMPTS}
+      AND (("status" = 'PENDING' AND "runAfter" <= (${now}::timestamptz AT TIME ZONE 'UTC')) OR ("status" = 'RUNNING' AND "lockedAt" < (${stale}::timestamptz AT TIME ZONE 'UTC')))
+      ORDER BY "runAfter" ASC FOR UPDATE SKIP LOCKED LIMIT 1`;
+    const candidate = rows[0];
+    if (!candidate) return null;
+    return tx.backgroundJob.update({ where: { id: candidate.id },
+      data: { status: "RUNNING", lockedAt: now, leaseToken: randomUUID(), attempts: { increment: 1 } } });
   });
-  if (!candidate) return null;
-
-  const claimed = await prisma.backgroundJob.updateMany({
-    where: {
-      id: candidate.id,
-      status: candidate.status,
-      updatedAt: candidate.updatedAt,
-    },
-    data: { status: "RUNNING", lockedAt: now, attempts: { increment: 1 } },
-  });
-  if (claimed.count === 0) return null;
-  return prisma.backgroundJob.findUniqueOrThrow({ where: { id: candidate.id } });
 }
 
 async function runJob(kind: string, sessionId: string): Promise<void> {
@@ -125,14 +111,14 @@ async function runJob(kind: string, sessionId: string): Promise<void> {
   }
 
   if (kind.startsWith(`${JOB_INVITE_EMAIL}:`)) {
-    await sendInviteEmail(sessionId);
+    await sendInviteEmail(sessionId, kind);
     return;
   }
 
   throw new Error(`Unknown background job kind: ${kind}`);
 }
 
-async function sendInviteEmail(sessionId: string): Promise<void> {
+async function sendInviteEmail(sessionId: string, kind: string): Promise<void> {
   const session = await prisma.interviewSession.findUniqueOrThrow({
     where: { id: sessionId },
     include: {
@@ -140,7 +126,7 @@ async function sendInviteEmail(sessionId: string): Promise<void> {
       organization: { select: { name: true, brandColor: true } },
     },
   });
-  if (session.status !== InterviewStatus.PENDING) return;
+  if (session.status !== InterviewStatus.PENDING || session.expiresAt <= new Date() || kind !== inviteEmailJobKind(session.expiresAt)) return;
 
   const snapshot = readTemplateSnapshot(session.templateSnapshot);
   const result = await sendInterviewInvite({
